@@ -99,6 +99,7 @@ export async function runScenario(scenario) {
     const ui = await attach('host window', PORT + 1, (page) => page.url.includes('/src/ui/'));
     await scenario({ host, ui, url: `http://127.0.0.1:${PORT}/`, dataDirectory: path.join(work, 'host') });
     console.log('OK');
+    if (process.env.SHOW_HOST_LOG) console.log('--- host log ---\n' + host.log);
   } catch (error) {
     console.error(error);
     console.error('--- host log ---\n' + (host?.log ?? ''));

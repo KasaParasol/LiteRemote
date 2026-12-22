@@ -152,6 +152,10 @@ async function onSignal(message, answered) {
     await enqueue(() => connection.setRemoteDescription({ type: 'answer', sdp: withStartBitrate(message.sdp) }));
     remoteReady();
   } else if (message.type === 'ice') {
+    // Browsers hide their LAN address behind an mDNS name, which the host cannot resolve.
+    // The connection does not need it: the client reaches the host's address, and the
+    // host learns the client's from that.
+    if (/ [0-9a-f-]+\.local /i.test(message.candidate?.candidate ?? '')) return;
     await answered;
     await connection.addIceCandidate(message.candidate);
   } else if (message.type === 'stats' && Number.isFinite(message.waitMs)) {
