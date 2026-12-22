@@ -36,12 +36,6 @@ export class Monitors extends EventEmitter {
     });
   }
 
-  /** The monitor with this id, or the primary one. */
-  find(id) {
-    const all = this.list();
-    return all.find((monitor) => monitor.id === id) ?? all.find(({ primary }) => primary) ?? all[0];
-  }
-
   /** What Chromium captures for video and sound. */
   async source(monitor) {
     const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } });

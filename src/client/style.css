@@ -2,8 +2,11 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 html, body { margin: 0; height: 100%; background: #000; color: #fff; font: 16px/1.6 system-ui, sans-serif; overflow: hidden; }
 [hidden] { display: none !important; }
-#screen, #tiles { position: fixed; left: 0; top: 0; transform-origin: 0 0; background: #000; }
-body.tiles #screen { opacity: 0; }
+#stage { position: fixed; left: 0; top: 0; transform-origin: 0 0; }
+#stage > * { position: absolute; left: 0; top: 0; background: #000; }
+#stage video { object-fit: fill; }
+body.tiles #stage video { opacity: 0; }
+body.tiles #stage video:not(#screen) { display: none; }
 body:not(.tiles) :is(#tiles, #pointer) { display: none; }
 #pointer { position: fixed; left: 0; top: 0; transform-origin: 0 0; pointer-events: none; }
 #surface { position: fixed; inset: 0; touch-action: none; outline: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
@@ -15,7 +18,7 @@ body:not(.tiles) :is(#tiles, #pointer) { display: none; }
 #options { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px 24px; }
 #options label { display: grid; gap: 4px; }
 select { font: inherit; padding: 6px; max-width: 80vw; }
-#audio { width: 20px; height: 20px; vertical-align: -4px; }
+#audio, #fullscreen { width: 20px; height: 20px; vertical-align: -4px; }
 #status { min-height: 1.6em; margin: 0; }
 .streaming #panel { display: none; }
 body:not(.streaming) :is(#handle, #toolbar, #clipboard) { display: none !important; }

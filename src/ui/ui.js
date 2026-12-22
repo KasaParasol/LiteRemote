@@ -24,7 +24,7 @@ function render({ urls, clients, settings }) {
   statsLines.clear();
   $('clients').replaceChildren(...clients.map((client) => {
     const status = !client.connected ? '未接続'
-      : client.monitor ? `接続中・${client.monitor.name} (${client.monitor.width}×${client.monitor.height})${client.audio ? '・音声あり' : ''}` : '準備中';
+      : client.view ? `接続中・${client.view.name} (${client.view.width}×${client.view.height})${client.audio ? '・音声あり' : ''}` : '準備中';
     const stats = element('small');
     if (client.connected) statsLines.set(client.id, stats);
     const control = element('input', { type: 'checkbox', checked: client.control, onchange: ({ target }) => host.setControl(client.id, target.checked) });

@@ -28,10 +28,6 @@ export class MockMonitors extends EventEmitter {
     return MONITORS.map((monitor) => ({ ...monitor }));
   }
 
-  find(id) {
-    return this.list().find((monitor) => monitor.id === id) ?? this.list()[0];
-  }
-
   async source(monitor) {
     let window = this.#windows.get(monitor.id);
     if (!window || window.isDestroyed()) {

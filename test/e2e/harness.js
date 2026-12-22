@@ -43,14 +43,14 @@ export async function openChrome(name, url, args) {
   const profile = path.join(work, name);
   launch(CHROME, [`--user-data-dir=${profile}`, '--remote-debugging-port=0', '--no-first-run', '--no-default-browser-check', '--mute-audio', ...args, 'about:blank']);
   const port = await until(`${name} started`, () => fs.readFileSync(path.join(profile, 'DevToolsActivePort'), 'utf8').split('\n')[0]);
-  const { send, evaluate } = await attach(name, port, ({ type }) => type === 'page');
+  const { send, evaluate, dialogs } = await attach(name, port, ({ type }) => type === 'page');
   await send('Page.enable');
   await send('Page.addScriptToEvaluateOnNewDocument', {
     source: 'window.peers = []; const Peer = RTCPeerConnection; window.RTCPeerConnection = function (...a) { const p = new Peer(...a); peers.push(p); return p; };',
   });
   await send('Page.navigate', { url });
   await until(`${name} loaded`, () => evaluate('document.readyState === "complete" && location.href !== "about:blank"'));
-  return { send, evaluate };
+  return { send, evaluate, dialogs };
 }
 
 export async function attach(name, port, pick) {
@@ -59,8 +59,15 @@ export async function attach(name, port, pick) {
   await new Promise((resolve, reject) => Object.assign(socket, { onopen: resolve, onerror: reject }));
   const pending = new Map();
   let nextId = 1;
+  const dialogs = [];
   socket.onmessage = ({ data }) => {
-    const { id, result, error } = JSON.parse(data);
+    const { id, result, error, method, params } = JSON.parse(data);
+    if (method === 'Page.javascriptDialogOpening') {
+      // "Leave this site?" while connected: recorded, then confirmed.
+      dialogs.push(params.type);
+      socket.send(JSON.stringify({ id: nextId++, method: 'Page.handleJavaScriptDialog', params: { accept: true } }));
+      return;
+    }
     if (!pending.has(id)) return;
     const { resolve, reject } = pending.get(id);
     pending.delete(id);
@@ -76,7 +83,7 @@ export async function attach(name, port, pick) {
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
     return result.value;
   };
-  return { send, evaluate };
+  return { send, evaluate, dialogs };
 }
 
 export async function tap(client) {

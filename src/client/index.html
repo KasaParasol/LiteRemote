@@ -11,8 +11,10 @@
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <video id="screen" playsinline autoplay></video>
-  <canvas id="tiles"></canvas>
+  <div id="stage">
+    <video id="screen" playsinline autoplay></video>
+    <canvas id="tiles"></canvas>
+  </div>
   <canvas id="pointer" hidden></canvas>
   <div id="surface" tabindex="-1"></div>
   <textarea id="ime" aria-label="キーボード入力" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
@@ -75,6 +77,7 @@
       </label>
     </div>
     <label><input id="audio" type="checkbox"> PC の音声もこの端末で再生する</label>
+    <label><input id="fullscreen" type="checkbox"> フルスクリーンで表示する<span id="keyboard-lock-note">（Ctrl+W などのショートカットも PC に送る）</span></label>
     <p id="status" role="status"></p>
   </div>
   <script type="module" src="/client.js"></script>

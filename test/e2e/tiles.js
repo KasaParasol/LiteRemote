@@ -184,5 +184,19 @@ await runScenario(async ({ host, url, ui, dataDirectory }) => {
   await tap(client);
   await drawn('1200x1600');
   assert.equal(approvals(), 1, 'a returning client must not be approved again');
+
+  // All monitors, placed as on the desktop: 2000x1200 and 1200x1600 side by side.
+  await choose(client, 'chroma', '444'); // left at 4:2:2 above
+  await choose(client, 'monitor-switch', 'all');
+  await drawn('3200x1600');
+  await until('both monitors sharp', async () => {
+    const contrast = await client.evaluate(`[100, 2100].map((x) => { const d = document.getElementById('tiles').getContext('2d').getImageData(x, 100, 2, 1).data; return Math.abs(d[0] - d[4]) + Math.abs(d[2] - d[6]); })`);
+    if (contrast.some((value) => value < 380)) throw new Error(`contrast ${contrast}`);
+    return true;
+  });
+  // 3200x1600 in 1000x600 CSS pixels: scale 0.3125, 50 pixels of border above and below.
+  await until('control allowed', () => client.evaluate('document.body.classList.contains("control")'));
+  await client.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 750, y: 50 + 100 * 0.3125 });
+  await until('pointer on the second monitor', () => inputLog(host).includes('move 2400 100'));
   void dataDirectory;
 });

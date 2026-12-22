@@ -39,13 +39,10 @@ function setup(t, { approve = async () => ({ control: true }), openFails = () =>
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'rd-'));
   t.after(() => fs.rmSync(directory, { recursive: true }));
   const monitorList = MONITORS.map((monitor) => ({ ...monitor }));
-  const monitors = Object.assign(new EventEmitter(), {
-    list: () => monitorList,
-    find: (id) => monitorList.find((m) => m.id === id) ?? monitorList.find((m) => m.primary),
-  });
+  const monitors = Object.assign(new EventEmitter(), { list: () => monitorList.map((monitor) => ({ ...monitor })) });
   const injected = [];
   const input = {
-    apply: (monitor, message) => (injected.push([monitor.id, ...message]), true),
+    apply: (view, message) => (injected.push([view.id, ...message]), true),
     release: () => injected.push(['release']),
   };
   const clipboard = Object.assign(new EventEmitter(), { text: 'host text', read() { return this.text; }, write(text) { this.text = text; } });
@@ -78,12 +75,12 @@ test('a new client is approved, gets a key and streams the primary monitor', asy
   socket.hello({ audio: true });
   await sleep(10);
   assert.equal(streams.length, 1);
-  assert.equal(streams[0].monitor.id, 'm1');
+  assert.equal(streams[0].view.id, 'm1');
   assert.equal(streams[0].audio, true);
   assert.equal(streams[0].key, registry.get(ID).key);
   assert.match(registry.get(ID).key, /^[0-9a-f]{64}$/);
   assert.deepEqual(types(socket), ['challenge', 'approval', 'control', 'starting', 'monitors']);
-  assert.deepEqual(socket.sent.find(({ type }) => type === 'monitors').monitors.map(({ id }) => id), ['m1', 'm2']);
+  assert.deepEqual(socket.sent.find(({ type }) => type === 'monitors').monitors.map(({ id }) => id), ['all', 'm1', 'm2']);
 });
 
 test('a returning client proves its key and is not asked again', async (t) => {
@@ -120,8 +117,18 @@ test('choosing another monitor restarts the stream on it', async (t) => {
   await sleep(10);
   socket.hello({ monitor: 'm2' });
   await sleep(10);
-  assert.deepEqual(open(streams).map(({ monitor }) => monitor.id), ['m2']);
+  assert.deepEqual(open(streams).map(({ view }) => view.id), ['m2']);
   assert.equal(socket.sent.filter(({ type }) => type === 'monitors').at(-1).current, 'm2');
+});
+
+test('all monitors at once, with input across the whole desktop', async (t) => {
+  const { streams, injected, connect } = setup(t);
+  connect().hello({ monitor: 'all' });
+  await sleep(10);
+  const [stream] = open(streams);
+  assert.deepEqual([stream.view.width, stream.view.height, stream.view.parts.map(({ id, left, top }) => [id, left, top])], [3000, 1920, [['m1', 0, 0], ['m2', 1920, 0]]]);
+  stream.onInput(JSON.stringify(['move', 0.9, 0.9]));
+  assert.deepEqual(injected, [['all', 'move', 0.9, 0.9]]);
 });
 
 test('a monitor that changes its mode is captured again', async (t) => {
@@ -132,7 +139,7 @@ test('a monitor that changes its mode is captured again', async (t) => {
   monitors.emit('change');
   await sleep(10);
   assert.equal(streams.length, 2);
-  assert.equal(open(streams)[0].monitor.width, 2560);
+  assert.equal(open(streams)[0].view.width, 2560);
 });
 
 test('input reaches the injector only while control is allowed', async (t) => {

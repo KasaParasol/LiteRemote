@@ -3,24 +3,26 @@
 
 import { EventEmitter } from 'node:events';
 import { createNonce, verify } from './auth.js';
+import { choices, resolve, sameView } from './layout.js';
 
 const CLIENT_ID = /^[0-9a-f]{32}$/;
 const MAX_PENDING_APPROVALS = 3; // the LAN must not be able to flood the host with dialogs
 const MAX_CLIPBOARD = 1_000_000;
 
 /**
- * One session per client id: the WebSocket, the chosen monitor and the stream.
+ * One session per client id: the WebSocket, the chosen view (one monitor or all,
+ * see layout.js) and the stream.
  *
  * Every message that needs a (re)start just updates `wanted`; a per-session loop
  * then brings the actual state in line. Switching monitors, reconnecting and
  * toggling audio are therefore all the same operation.
  *
  * Collaborators are injected so that this logic can be tested without Electron:
- *   monitors: { list(), find(id) } + 'change' event
- *   openStream({ client, monitor, audio, method, chroma, key, onSignal, onEnded, onInput }):
+ *   monitors: { list() } + 'change' event
+ *   openStream({ client, view, audio, method, chroma, key, onSignal, onEnded, onInput }):
  *     Promise<{ signal(message), clipboard(text), close() }>
  *   approve(name, { known }): Promise<null | { control }>
- *   input: { apply(monitor, message), release() }
+ *   input: { apply(view, message), release() }
  *   clipboard: { read(), write(text) } + 'change' (text) event
  */
 export class SessionManager extends EventEmitter {
@@ -86,7 +88,7 @@ export class SessionManager extends EventEmitter {
         name: client.name,
         control: client.control,
         connected: Boolean(session?.socket),
-        monitor: session?.stream ? session.monitor : null,
+        view: session?.stream ? { name: session.view.name, width: session.view.width, height: session.view.height } : null,
         method: session?.wanted?.method ?? null,
         audio: session?.stream ? session.wanted.audio : false,
       };
@@ -156,7 +158,7 @@ export class SessionManager extends EventEmitter {
   #claim(client, socket) {
     let session = this.#sessions.get(client.id);
     if (!session) {
-      session = { id: client.id, client, socket: null, wanted: null, monitor: null, stream: null, epoch: 0, dirty: false, running: null, controlled: false };
+      session = { id: client.id, client, socket: null, wanted: null, view: null, stream: null, epoch: 0, dirty: false, running: null, controlled: false };
       this.#sessions.set(client.id, session);
     }
     session.client = client;
@@ -180,16 +182,14 @@ export class SessionManager extends EventEmitter {
     for (const session of this.#sessions.values()) {
       if (!session.socket) continue;
       this.#sendMonitors(session);
-      const now = this.#monitors.find(session.monitor?.id);
       // Another size or position needs a new capture; a vanished monitor falls back to the primary one.
-      if (session.monitor && !sameMonitor(now, session.monitor)) this.#restart(session);
+      if (session.view && !sameView(resolve(this.#monitors.list(), session.wanted?.monitor), session.view)) this.#restart(session);
     }
     this.emit('change');
   }
 
   #sendMonitors(session) {
-    const monitors = this.#monitors.list().map(({ id, name, width, height, primary }) => ({ id, name, width, height, primary }));
-    send(session.socket, { type: 'monitors', monitors, current: session.monitor?.id ?? null });
+    send(session.socket, { type: 'monitors', monitors: choices(this.#monitors.list()), current: session.view?.id ?? null });
   }
 
   #onInput(session, data) {
@@ -210,7 +210,7 @@ export class SessionManager extends EventEmitter {
         this.#clipboard.write(session.clipboard);
         session.clipboard = null;
       }
-    } else if (session.monitor && this.#input.apply(session.monitor, message)) {
+    } else if (session.view && this.#input.apply(session.view, message)) {
       session.controlled = true;
     }
   }
@@ -237,14 +237,13 @@ export class SessionManager extends EventEmitter {
 
       try {
         send(socket, { type: 'status', state: 'starting' });
-        const monitor = this.#monitors.find(wanted.monitor);
-        if (!monitor) throw new Error('no-monitor');
-        session.monitor = { ...monitor }; // as captured, to notice later changes
+        session.view = resolve(this.#monitors.list(), wanted.monitor);
+        if (!session.view) throw new Error('no-monitor');
         this.#sendMonitors(session);
         const epoch = ++session.epoch;
         const stream = await this.#openStream({
           client,
-          monitor: session.monitor,
+          view: session.view,
           audio: wanted.audio,
           method: wanted.method,
           chroma: wanted.chroma,
@@ -289,8 +288,6 @@ function wanted({ monitor, method, chroma, audio }) {
     audio: audio === true,
   };
 }
-
-const sameMonitor = (a, b) => a && b && a.id === b.id && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
 
 function send(socket, message) {
   if (socket?.readyState === 1) socket.send(JSON.stringify(message));

@@ -10,19 +10,22 @@ const TILE_HEADER = 14;
 const SHAPE_HEADER = 10;
 const MAX_CURSOR = 128; // browsers ignore larger cursor images
 
-/** Draws what arrives over the data channels. Message format: native/tilecast. */
+/**
+ * Draws what arrives over the data channels. Message format: native/tilecast.
+ * Each monitor of the view has its own channels and its own place on the canvas.
+ */
 export class TileView {
   #canvas;
   #context;
   #pointer;
   #viewport;
   #surface;
-  #pointerSequence = 0;
-  #position = null; // { x, y, visible } of the remote pointer, top left of its shape
+  #parts = [];
+  #channels = new Map(); // monitor index -> { pending, drawing, sequence }
+  #positions = new Map(); // monitor index -> { x, y, visible, at }: the remote pointer as each monitor reports it
+  #position = null; // the one shown: top left of its shape, on the canvas
   #shape = null;    // { width, height, hotX, hotY }
   #cursorScale = 0;
-  #pending = [];
-  #drawing = Promise.resolve();
   #active = false;
   localPointer = false; // a mouse on this device moves the pointer: show it as the local cursor instead
 
@@ -42,13 +45,14 @@ export class TileView {
   }
 
   /** Prepares for a new connection. An unchanged size keeps the last picture on screen. */
-  reset({ width, height }) {
+  reset({ width, height, parts }) {
     if (this.#canvas.width !== width || this.#canvas.height !== height) Object.assign(this.#canvas, { width, height });
+    this.#parts = parts ?? [{ left: 0, top: 0, width, height }];
     this.#active = true;
     this.#pointer.hidden = true;
-    this.#pointerSequence = 0;
+    this.#channels.clear();
+    this.#positions.clear();
     this.#position = null;
-    this.#pending = [];
   }
 
   stop() {
@@ -57,9 +61,11 @@ export class TileView {
     this.#surface.style.cursor = '';
   }
 
-  attach(channel) {
+  /** The channels of the monitor at this index of the view. */
+  attach(channel, index = 0) {
     channel.binaryType = 'arraybuffer';
-    channel.onmessage = ({ data }) => this.#receive(new DataView(data), channel);
+    if (!this.#channels.has(index)) this.#channels.set(index, { pending: [], drawing: Promise.resolve(), sequence: 0 });
+    channel.onmessage = ({ data }) => this.#receive(new DataView(data), channel, index);
   }
 
   setLocalPointer(local) {
@@ -69,23 +75,25 @@ export class TileView {
     this.#placePointer();
   }
 
-  #receive(view, channel) {
+  #receive(view, channel, index) {
+    const state = this.#channels.get(index);
+    const { left = 0, top = 0 } = this.#parts[index] ?? {};
     switch (view.getUint8(0)) {
       case TILE: {
         const image = new Blob([new Uint8Array(view.buffer, TILE_HEADER)], { type: 'image/jpeg' });
-        this.#pending.push({ x: view.getUint16(6, true), y: view.getUint16(8, true), bitmap: createImageBitmap(image) });
+        state.pending.push({ x: left + view.getUint16(6, true), y: top + view.getUint16(8, true), bitmap: createImageBitmap(image) });
         break;
       }
       case MOVE: {
         const [sx, sy, width, height, x, y] = [6, 8, 10, 12, 14, 16].map((offset) => view.getUint16(offset, true));
-        this.#pending.push({ move: { sx, sy, width, height, x, y } });
+        state.pending.push({ move: { sx: left + sx, sy: top + sy, width, height, x: left + x, y: top + y } });
         break;
       }
       case END: {
-        const steps = this.#pending;
-        this.#pending = [];
+        const steps = state.pending;
+        state.pending = [];
         const acknowledgement = view.buffer.slice(2, 6);
-        this.#drawing = this.#drawing.then(() => this.#draw(steps)).then(() => {
+        state.drawing = state.drawing.then(() => this.#draw(steps)).then(() => {
           // The host sends the next large change only after this.
           if (channel.readyState === 'open') channel.send(acknowledgement);
         });
@@ -103,9 +111,15 @@ export class TileView {
       }
       case POINTER: {
         const sequence = view.getUint32(2, true);
-        if (sequence <= this.#pointerSequence) break; // overtaken on the way
-        this.#pointerSequence = sequence;
-        this.#position = { visible: view.getUint8(1) !== 0, x: view.getInt16(6, true), y: view.getInt16(8, true) };
+        if (sequence <= state.sequence) break; // overtaken on the way
+        state.sequence = sequence;
+        const visible = view.getUint8(1) !== 0;
+        const previous = this.#positions.get(index);
+        // A pointer that keeps resting must not take over from the monitor it has moved to.
+        const at = visible && !(previous?.visible && previous.x === left + view.getInt16(6, true) && previous.y === top + view.getInt16(8, true)) ? performance.now() : previous?.at ?? 0;
+        this.#positions.set(index, { visible, x: left + view.getInt16(6, true), y: top + view.getInt16(8, true), at });
+        // Only one monitor has the pointer; the others report it as hidden.
+        this.#position = [...this.#positions.values()].filter((p) => p.visible).sort((a, b) => b.at - a.at)[0] ?? { visible: false };
         this.#placePointer();
         break;
       }

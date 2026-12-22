@@ -10,7 +10,7 @@ const $ = (id) => document.getElementById(id);
 const root = document.documentElement;
 const body = document.body;
 const video = $('screen');
-const viewport = new Viewport([video, $('tiles')]);
+const viewport = new Viewport([$('stage')]);
 const tiles = new TileView($('tiles'), $('pointer'), viewport, $('surface'));
 const CLIPBOARD_CHUNK = 32_000;
 
@@ -59,6 +59,10 @@ const input = new InputController({
 const requestFullscreen = root.requestFullscreen ?? root.webkitRequestFullscreen;
 const exitFullscreen = document.exitFullscreen ?? document.webkitExitFullscreen;
 const fullscreenElement = () => document.fullscreenElement ?? document.webkitFullscreenElement;
+// Keyboard Lock hands keys such as Ctrl+W, Ctrl+T and Alt+Tab to the page instead of the
+// browser, but only in fullscreen and only in a secure context (https, or an origin the
+// browser has been told to treat as secure).
+const keyboardLock = navigator.keyboard?.lock ? navigator.keyboard : null;
 
 function setStatus(text) {
   $('status').textContent = text;
@@ -72,13 +76,36 @@ function showPanel(text) {
 }
 
 async function begin() {
-  // Phones need fullscreen to get rid of the browser bars; elsewhere it is optional.
-  if (requestFullscreen && !fullscreenElement() && matchMedia('(pointer: coarse)').matches) {
-    await requestFullscreen.call(root, { navigationUI: 'hide' }).catch(() => {});
-  }
+  if ($('fullscreen').checked) await enterFullscreen();
   active = true;
   connect();
 }
+
+async function enterFullscreen() {
+  if (!requestFullscreen) return;
+  if (!fullscreenElement()) await requestFullscreen.call(root, { navigationUI: 'hide' }).catch(() => {});
+  await lockKeys();
+}
+
+async function lockKeys() {
+  if (keyboardLock && fullscreenElement()) await keyboardLock.lock().catch(() => {});
+}
+
+function onFullscreenChange() {
+  if (fullscreenElement()) lockKeys();
+  else keyboardLock?.unlock();
+  document.querySelector('[data-action=fullscreen]').classList.toggle('active', Boolean(fullscreenElement()));
+}
+document.addEventListener('fullscreenchange', onFullscreenChange);
+document.addEventListener('webkitfullscreenchange', onFullscreenChange);
+
+// Without Keyboard Lock, Ctrl+W and the like still reach the browser. Asking before
+// the page goes away at least keeps the connection from closing by accident.
+addEventListener('beforeunload', (event) => {
+  if (!active || !body.classList.contains('streaming')) return;
+  event.preventDefault();
+  event.returnValue = '';
+});
 
 // ------------------------------------------------------------- signaling
 
@@ -223,9 +250,20 @@ setInterval(async () => {
   }
 }, 2000);
 
-video.addEventListener('resize', () => {
-  if (!body.classList.contains('tiles') && video.videoWidth) viewport.setContent(video.videoWidth, video.videoHeight);
-});
+/**
+ * One video element per monitor of the view, each at its place. The first is
+ * #screen, which also plays the sound (and keeps phones awake while rectangles are drawn).
+ */
+let videos = [video];
+function layoutVideos(parts) {
+  for (const extra of videos.slice(1)) extra.remove();
+  videos = parts.map((part, i) => {
+    const element = i === 0 ? video : Object.assign(document.createElement('video'), { playsInline: true, autoplay: true, muted: true });
+    Object.assign(element.style, { left: `${part.left}px`, top: `${part.top}px`, width: `${part.width}px`, height: `${part.height}px` });
+    if (i > 0) $('stage').append(element);
+    return element;
+  });
+}
 
 async function answer(offer) {
   closePeer();
@@ -234,23 +272,27 @@ async function answer(offer) {
   epoch = offer.epoch;
 
   body.classList.toggle('tiles', Boolean(offer.tiles));
-  if (offer.tiles) {
-    tiles.reset(offer.tiles);
-    viewport.setContent(offer.tiles.width, offer.tiles.height);
-  }
+  const view = offer.tiles ?? offer.video;
+  viewport.setContent(view.width, view.height);
+  layoutVideos(offer.video?.parts ?? [{ left: 0, top: 0, width: 1, height: 1 }]);
+  if (offer.tiles) tiles.reset(offer.tiles);
   current.ondatachannel = ({ channel }) => {
     if (channel.label === 'input') attachInput(channel);
-    else if (offer.tiles) tiles.attach(channel);
+    else if (offer.tiles) tiles.attach(channel, Number(channel.label.split('-')[1]) || 0);
   };
-  video.srcObject = offer.tiles ? keepAwakeStream() : null;
+  video.srcObject = offer.tiles ? keepAwakeStream() : new MediaStream();
+  for (const extra of videos.slice(1)) extra.srcObject = new MediaStream();
 
   current.onicecandidate = ({ candidate }) => {
     if (candidate) send({ type: 'ice', epoch: offer.epoch, candidate });
   };
-  current.ontrack = ({ track, streams, receiver }) => {
+  current.ontrack = ({ track, receiver, transceiver }) => {
     receiver.jitterBufferTarget = 0; // a remote desktop needs low latency more than smoothness
-    if (offer.tiles) video.srcObject.addTrack(track);
-    else if (video.srcObject !== streams[0]) video.srcObject = streams[0];
+    // Sound goes with the first video element; each picture to the element of its monitor.
+    const index = track.kind === 'video' ? offer.video?.parts.findIndex(({ mid }) => mid === transceiver.mid) ?? 0 : 0;
+    const element = videos[Math.max(0, index)];
+    element.srcObject.addTrack(track);
+    element.play().catch(() => {});
     play();
   };
   if (offer.tiles) play();
@@ -360,7 +402,7 @@ const ACTIONS = {
     $('clipboard-badge').hidden = true;
   },
   zoom: () => viewport.reset(),
-  fullscreen: () => (fullscreenElement() ? exitFullscreen?.call(document) : requestFullscreen?.call(root).catch(() => {})),
+  fullscreen: () => (fullscreenElement() ? exitFullscreen?.call(document) : enterFullscreen()),
   disconnect: () => {
     $('toolbar').hidden = true;
     stop('切断しました');
@@ -370,6 +412,10 @@ const ACTIONS = {
 // ---------------------------------------------------------------- options
 
 $('audio').checked = localStorage.getItem('audio') === 'true';
+// Phones need fullscreen to get rid of the browser bars; with Keyboard Lock it also keeps browser shortcuts away.
+$('fullscreen').checked = (localStorage.getItem('fullscreen') ?? String(matchMedia('(pointer: coarse)').matches || Boolean(keyboardLock))) === 'true';
+$('fullscreen').disabled = !requestFullscreen;
+$('keyboard-lock-note').hidden = !keyboardLock;
 $('method').value = localStorage.getItem('method') ?? 'tiles';
 $('chroma').value = localStorage.getItem('chroma') ?? '444';
 $('monitor').append(new Option('メインのディスプレイ', ''));
@@ -381,11 +427,12 @@ function onOptionChange({ target } = {}) {
   }
   $('chroma-option').hidden = $('method').value !== 'tiles';
   localStorage.setItem('audio', $('audio').checked);
+  localStorage.setItem('fullscreen', $('fullscreen').checked);
   localStorage.setItem('method', $('method').value);
   localStorage.setItem('chroma', $('chroma').value);
   if (active) sendHello();
 }
-for (const id of ['audio', 'method', 'chroma', 'monitor', 'monitor-switch']) $(id).onchange = onOptionChange;
+for (const id of ['audio', 'fullscreen', 'method', 'chroma', 'monitor', 'monitor-switch']) $(id).onchange = onOptionChange;
 onOptionChange();
 $('start').onclick = () => {
   video.muted = false;

@@ -88,6 +88,7 @@ await runScenario(async ({ host, ui, url, dataDirectory }) => {
   // Leave and return: same id, same registration.
   await client.send('Page.navigate', { url: 'about:blank' });
   await sleep(1000);
+  assert.deepEqual(client.dialogs, ['beforeunload'], 'leaving while connected must ask first');
   await client.send('Page.navigate', { url });
   await until('page reloaded', () => client.evaluate('Boolean(document.getElementById("start")) && document.readyState === "complete"'));
   assert.equal(await client.evaluate('localStorage.getItem("clientId")'), id);
@@ -95,4 +96,13 @@ await runScenario(async ({ host, ui, url, dataDirectory }) => {
   await streaming(client, '1200x1600');
   const registered = JSON.parse(fs.readFileSync(path.join(dataDirectory, 'clients.json'), 'utf8'));
   assert.deepEqual(registered.map((entry) => entry.id), [id], 'a returning client must not be registered twice');
+
+  // All monitors: one video per monitor, each at its place.
+  await client.evaluate(`(() => { const s = document.getElementById('monitor-switch'); s.value = 'all'; s.dispatchEvent(new Event('change')); })()`);
+  const all = await until('two videos', async () => {
+    const shown = await client.evaluate(`[...document.querySelectorAll('#stage video')].map((v) => [v.videoWidth, v.videoHeight, v.style.left])`);
+    if (shown.length === 2 && shown[0][0] === 2000 && shown[1][0] === 1200 && shown[1][2] === '2000px') return shown;
+    throw new Error(JSON.stringify(shown));
+  }, 15_000);
+  console.log('all monitors', all);
 });
