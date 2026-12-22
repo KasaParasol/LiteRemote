@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { InputController } from './input.js';
+import { Keymap, KeymapDialog } from './keymap.js';
 import { hmacSha256 } from './sha256.js';
 import { TileView } from './tiles.js';
 import { Viewport } from './viewport.js';
@@ -42,7 +43,13 @@ let retryTimer;
 let sentHello = '';
 let incomingClipboard = '';
 
+const keymap = new Keymap();
+const keymapDialog = new KeymapDialog($('keymap'), keymap);
+$('keymap').querySelector('[data-close]').addEventListener('click', () => $('surface').focus({ preventScroll: true }));
+$('keymap-open').onclick = () => keymapDialog.open();
+
 const input = new InputController({
+  keymap,
   surface: $('surface'),
   viewport,
   ime: $('ime'),
@@ -113,7 +120,7 @@ function connect() {
   clearTimeout(retryTimer);
   socket?.close();
   setStatus('接続しています…');
-  const current = new WebSocket(`ws://${location.host}/ws`);
+  const current = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
   socket = current;
   nonce = null;
   sentHello = '';
@@ -400,6 +407,10 @@ const ACTIONS = {
   clipboard: () => {
     $('clipboard').hidden = !$('clipboard').hidden;
     $('clipboard-badge').hidden = true;
+  },
+  keymap: () => {
+    $('toolbar').hidden = true;
+    keymapDialog.open();
   },
   zoom: () => viewport.reset(),
   fullscreen: () => (fullscreenElement() ? exitFullscreen?.call(document) : enterFullscreen()),

@@ -7,6 +7,7 @@
 //   ['wheel', v, h]         120 per notch; positive scrolls up / right
 //   ['key', code, down]     KeyboardEvent.code; the host's layout decides the character
 //   ['text', text]          typed characters, e.g. from a soft keyboard or an IME on this device
+//   ['mask']                keeps a released Alt or Win from opening the menu bar or Start
 //   ['release']             let go of everything
 //
 // A mouse moves the host's pointer directly. A touch screen works like one too:
@@ -22,6 +23,7 @@ const SCROLL_SLOP = 12;
 const SENTINEL = '  ';        // keeps something in the soft keyboard's field for backspace to delete
 const MODIFIERS = new Set(['ControlLeft', 'ControlRight', 'ShiftLeft', 'ShiftRight', 'AltLeft', 'AltRight', 'MetaLeft', 'MetaRight']);
 const BUTTON_BITS = [[1, 0], [4, 1], [2, 2], [8, 3], [16, 4]]; // PointerEvent.buttons bit -> button
+const SIDES = { ctrl: ['ControlLeft', 'ControlRight'], alt: ['AltLeft', 'AltRight'], shift: ['ShiftLeft', 'ShiftRight'], meta: ['MetaLeft', 'MetaRight'] };
 
 export class InputController {
   #surface;
@@ -41,13 +43,17 @@ export class InputController {
   #held = new Set();      // key codes the host believes are down
   #sticky = new Set();    // modifiers latched from the toolbar
   #pasteTimer = 0;
+  #keymap;
+  #remapped = new Map();  // key code here -> key code held on the host instead
+  #swallowed = new Set(); // keys here whose release means nothing to the host
 
   /**
    * @param {{ surface: HTMLElement, viewport: import('./viewport.js').Viewport, ime: HTMLTextAreaElement,
    *           send(message: any[]): void, onPointerKind(mouse: boolean): void, onSticky(codes: Set<string>): void,
-   *           onPaste(text: string): void }} options
+   *           onPaste(text: string): void, keymap?: import('./keymap.js').Keymap }} options
    */
-  constructor({ surface, viewport, ime, send, ...hooks }) {
+  constructor({ surface, viewport, ime, send, keymap, ...hooks }) {
+    this.#keymap = keymap ?? { match: () => null };
     this.#surface = surface;
     this.#viewport = viewport;
     this.#ime = ime;
@@ -85,6 +91,8 @@ export class InputController {
     if (!this.enabled) return;
     if (this.#held.size || this.#sticky.size || this.#buttons) this.#send(['release']);
     this.#held.clear();
+    this.#remapped.clear();
+    this.#swallowed.clear();
     this.#buttons = 0;
     if (this.#sticky.size) {
       this.#sticky.clear();
@@ -127,9 +135,10 @@ export class InputController {
 
   #onKey(event, down) {
     if (!this.enabled || !document.body.classList.contains('streaming')) return;
-    if (event.target !== this.#ime && event.target.closest?.('input, textarea, select, #toolbar, #clipboard')) return;
+    if (event.target !== this.#ime && event.target.closest?.('input, textarea, select, #toolbar, #clipboard, #keymap')) return;
     // Characters being composed or typed on a soft keyboard arrive as text instead.
     if (!event.code || event.isComposing || event.key === 'Process' || event.keyCode === 229) return;
+    if (this.#mapped(event, down)) return;
     if (down && event.code === 'KeyV' && (event.ctrlKey || event.metaKey) && !event.altKey && !event.repeat) {
       // Let the browser produce a paste event first, so that the host gets this device's clipboard before Ctrl+V.
       clearTimeout(this.#pasteTimer);
@@ -143,6 +152,66 @@ export class InputController {
       if (!this.#held.delete(event.code)) return;
       this.#send(['key', event.code, false]);
     }
+  }
+
+  /** Applies this device's key assignments; true if the key was dealt with. */
+  #mapped(event, down) {
+    if (!down) {
+      if (this.#swallowed.delete(event.code)) {
+        event.preventDefault();
+        return true;
+      }
+      const code = this.#remapped.get(event.code);
+      if (!code) return false;
+      event.preventDefault();
+      this.#remapped.delete(event.code);
+      if (this.#held.delete(code)) this.#send(['key', code, false]);
+      return true;
+    }
+    const held = this.#remapped.get(event.code);
+    if (held) { // a repeat
+      event.preventDefault();
+      this.#keyDown(held);
+      return true;
+    }
+    const rule = this.#keymap.match(event);
+    if (!rule) return false;
+    event.preventDefault();
+    const remap = !['ctrl', 'alt', 'shift', 'meta'].some((flag) => rule.from[flag] || rule.to[flag]);
+    if (remap) {
+      this.#remapped.set(event.code, rule.to.code);
+      this.#keyDown(rule.to.code);
+    } else {
+      this.#swallowed.add(event.code);
+      this.#shortcut(rule.to);
+    }
+    return true;
+  }
+
+  /** Taps a key combination on the host, whatever modifiers are held here. */
+  #shortcut(to) {
+    const extra = [];
+    const missing = [];
+    for (const [flag, codes] of Object.entries(SIDES)) {
+      const held = codes.filter((code) => this.#held.has(code) || this.#sticky.has(code));
+      if (to[flag] && !held.length) missing.push(codes[0]);
+      if (!to[flag]) extra.push(...held);
+    }
+    // Before letting go of Alt or Win: alone, their release would open the menu bar or Start.
+    if (extra.length) this.#send(['mask']);
+    for (const code of extra) {
+      this.#held.delete(code);
+      this.#sticky.delete(code);
+      this.#send(['key', code, false]);
+    }
+    for (const code of missing) this.#send(['key', code, true]);
+    this.#send(['key', to.code, true]);
+    this.#send(['key', to.code, false]);
+    if (missing.length) {
+      if (missing.some((code) => code.startsWith('Alt') || code.startsWith('Meta'))) this.#send(['mask']);
+      for (const code of missing.reverse()) this.#send(['key', code, false]);
+    }
+    this.#releaseSticky();
   }
 
   #keyDown(code) {

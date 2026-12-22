@@ -9,6 +9,8 @@
 //   wheel <vertical> <horizontal>   120 per notch; positive scrolls up / right
 //   key <scancode> <extended 0|1> <0|1>   up or down
 //   text <hex of UTF-8>             types the characters, whatever the keyboard layout
+//   mask                            taps an unassigned key, so that letting go of Alt or Win
+//                                   after a shortcut opens neither the menu bar nor Start
 //   release                         lets go of every key and button still held
 //
 // stdout: "ready" once started. Problems are reported on stderr.
@@ -137,6 +139,14 @@ public:
         Send(m_inputs);
     }
 
+    void Mask()
+    {
+        // VK 0xE8 is unassigned; Windows itself uses it for this.
+        m_inputs.push_back(Key(0, 0, 0xE8));
+        m_inputs.push_back(Key(0, KEYEVENTF_KEYUP, 0xE8));
+        Send(m_inputs);
+    }
+
     void Release()
     {
         for (int id : std::set<int>(m_keys)) KeyStroke(id & 0xFF, (id & 0x100) != 0, false);
@@ -199,6 +209,7 @@ int main()
                 std::string hex;
                 if (input >> hex) injector.Text(FromHex(hex));
             }
+            else if (command == "mask") injector.Mask();
             else if (command == "release") injector.Release();
         }
         catch (const std::exception& error)

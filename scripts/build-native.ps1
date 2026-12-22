@@ -1,7 +1,7 @@
 # Copyright 2026 KasaParasol
 # SPDX-License-Identifier: Apache-2.0
 
-# Builds tilecast.exe and inputctl.exe into .\build. Does not install anything.
+# Builds tilecast.exe, inputctl.exe and literemote-service.exe into .\build. Does not install anything.
 # Needs Visual Studio 2022 (C++) and the Windows SDK.
 $ErrorActionPreference = 'Stop'
 $root  = Split-Path $PSScriptRoot -Parent
@@ -17,7 +17,7 @@ function Invoke-Checked([string]$what, [scriptblock]$command) {
     if ($LASTEXITCODE -ne 0) { throw "$what failed (exit code $LASTEXITCODE)" }
 }
 
-New-Item -ItemType Directory -Force "$obj\tilecast", "$obj\inputctl" | Out-Null
+New-Item -ItemType Directory -Force "$obj\tilecast", "$obj\inputctl", "$obj\service" | Out-Null
 
 # Import the compiler environment.
 cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
@@ -34,4 +34,8 @@ Invoke-Checked 'Compiling inputctl' {
     cl @common "/Fo$obj\inputctl\" "/Fd$obj\inputctl\" "$root\native\inputctl\inputctl.cpp" "/Fe$build\inputctl.exe" `
         /link /INCREMENTAL:NO "/PDB:$obj\inputctl.pdb" user32.lib
 }
-Write-Host "Built $build\tilecast.exe and $build\inputctl.exe"
+Invoke-Checked 'Compiling literemote-service' {
+    cl @common "/Fo$obj\service\" "/Fd$obj\service\" "$root\native\service\literemote-service.cpp" "/Fe$build\literemote-service.exe" `
+        /link /INCREMENTAL:NO "/PDB:$obj\service.pdb" advapi32.lib wtsapi32.lib userenv.lib shell32.lib ole32.lib
+}
+Write-Host "Built tilecast.exe, inputctl.exe and literemote-service.exe in $build"

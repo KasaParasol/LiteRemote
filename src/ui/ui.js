@@ -16,10 +16,13 @@ const METHODS = {
 const LIMITS = { bandwidth: '・回線が上限', cpu: '・PC の処理能力が上限' };
 const statsLines = new Map(); // client id -> element
 
-function render({ urls, clients, settings }) {
+function render({ urls, clients, settings, certificate }) {
   for (const [name, value] of Object.entries(settings)) document.querySelector(`#settings [name=${name}]`).value = value;
 
   $('urls').replaceChildren(...urls.map(({ url, qr }) => element('div', { className: 'url' }, element('img', { src: qr, alt: '' }), url)));
+  $('certificate').textContent = certificate
+    ? `自己署名証明書で https 配信中（${new Date(certificate.validTo).toLocaleDateString()} まで有効）。初回はブラウザに警告が出ます。指紋 SHA-256 ${certificate.fingerprint} が一致することを確かめてから進んでください。`
+    : 'http で配信中です。暗号化と Ctrl+W などの送信（Keyboard Lock）には https が必要です: scripts/generate-cert.ps1 で証明書を作ってください。';
 
   statsLines.clear();
   $('clients').replaceChildren(...clients.map((client) => {

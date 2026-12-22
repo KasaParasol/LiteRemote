@@ -7,7 +7,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
-<title>RemoteDesktop</title>
+<title>LiteRemote</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -26,6 +26,7 @@
       <select id="monitor-switch" aria-label="ディスプレイ"></select>
       <button class="tool control-only" data-action="keyboard" title="キーボード">⌨</button>
       <button class="tool control-only" data-action="clipboard" title="クリップボード">📋<span id="clipboard-badge" hidden>●</span></button>
+      <button class="tool control-only" data-action="keymap" title="キーの割り当て">⚙</button>
       <button class="tool" data-action="zoom" title="拡大を元に戻す">全体</button>
       <button class="tool" data-action="fullscreen" title="フルスクリーン">⛶</button>
       <button class="tool" data-action="disconnect">切断</button>
@@ -56,6 +57,38 @@
     </div>
   </div>
 
+  <div id="keymap" hidden role="dialog" aria-labelledby="keymap-title">
+    <h2 id="keymap-title">キーの割り当て（この端末のみ）</h2>
+    <p class="note">ブラウザや OS が先に使ってしまうキー（Ctrl+W・Alt+Tab・Win など）を、別のキーで PC に送れます。</p>
+    <ul class="rules"></ul>
+    <label>よく使う割り当てを追加
+      <select name="preset"><option value="">選んでください…</option></select>
+    </label>
+    <fieldset>
+      <legend>自分で追加</legend>
+      <div class="combo">
+        <span class="side">この端末で</span>
+        <label><input type="checkbox" name="from-ctrl">Ctrl</label>
+        <label><input type="checkbox" name="from-alt">Alt</label>
+        <label><input type="checkbox" name="from-shift">Shift</label>
+        <label><input type="checkbox" name="from-meta">Win/⌘</label>
+        <select class="key" name="from-code" aria-label="この端末のキー"></select>
+        <button type="button" data-record>押して入力</button>
+      </div>
+      <div class="combo">
+        <span class="side">PC には</span>
+        <label><input type="checkbox" name="to-ctrl">Ctrl</label>
+        <label><input type="checkbox" name="to-alt">Alt</label>
+        <label><input type="checkbox" name="to-shift">Shift</label>
+        <label><input type="checkbox" name="to-meta">Win</label>
+        <select class="key" name="to-code" aria-label="PC に送るキー"></select>
+      </div>
+      <p class="note">どちらにも Ctrl などを付けなければ、キーの置き換えになります（押している間ずっと別のキーとして働きます）。</p>
+      <button type="button" data-add>追加</button>
+    </fieldset>
+    <div class="buttons"><button type="button" data-close>閉じる</button></div>
+  </div>
+
   <div id="panel">
     <button id="start">タップして接続</button>
     <div id="options">
@@ -78,6 +111,7 @@
     </div>
     <label><input id="audio" type="checkbox"> PC の音声もこの端末で再生する</label>
     <label><input id="fullscreen" type="checkbox"> フルスクリーンで表示する<span id="keyboard-lock-note">（Ctrl+W などのショートカットも PC に送る）</span></label>
+    <button id="keymap-open" type="button">キーの割り当て…</button>
     <p id="status" role="status"></p>
   </div>
   <script type="module" src="/client.js"></script>

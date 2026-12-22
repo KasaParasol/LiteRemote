@@ -25,7 +25,7 @@ else runVariants();
 async function runVariants() {
   const { default: electron } = await import('electron');
   const { ELECTRON_RUN_AS_NODE, ...env } = process.env;
-  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'rd-diagnose-'));
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'lr-diagnose-'));
   // One after the other, so that they do not compete for the encoder.
   for (const [name, switches] of Object.entries(VARIANTS)) {
     console.log(`== ${name}`);

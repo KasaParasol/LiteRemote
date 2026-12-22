@@ -22,6 +22,7 @@ select { font: inherit; padding: 6px; max-width: 80vw; }
 #status { min-height: 1.6em; margin: 0; }
 .streaming #panel { display: none; }
 body:not(.streaming) :is(#handle, #toolbar, #clipboard) { display: none !important; }
+#keymap-open { font: inherit; padding: 6px 14px; border-radius: 8px; border: 1px solid #fff4; background: #222; color: #fff; }
 
 .tool { font: inherit; font-size: 15px; min-width: 44px; height: 40px; padding: 0 10px; border: 1px solid #fff4; border-radius: 8px; background: #222d; color: #fff; touch-action: manipulation; }
 .tool.active { background: #3c8ceb; border-color: #3c8ceb; }
@@ -41,3 +42,18 @@ body.control #view-only, body:not(.control) .control-only { display: none !impor
 #clipboard .buttons { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
 #clipboard button { font: inherit; padding: 6px 14px; border-radius: 8px; border: 0; background: #3c8ceb; color: #fff; }
 #clipboard #clipboard-close { background: #444; }
+
+#keymap { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 10; width: min(640px, calc(100vw - 32px)); max-height: calc(100vh - 32px);
+  overflow: auto; display: grid; gap: 10px; padding: 16px; border-radius: 12px; background: #1b1b1b; box-shadow: 0 8px 32px #000c; text-align: left; }
+#keymap h2 { margin: 0; font-size: 18px; }
+#keymap .note { margin: 0; font-size: 13px; opacity: .8; }
+#keymap .rules { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; }
+#keymap .rules li { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 4px 8px; border-radius: 6px; background: #000; }
+#keymap fieldset { display: grid; gap: 8px; border: 1px solid #fff3; border-radius: 8px; }
+#keymap .combo { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+#keymap .side { min-width: 6em; font-weight: bold; }
+#keymap label { white-space: nowrap; }
+#keymap button { font: inherit; padding: 4px 12px; border-radius: 8px; border: 0; background: #3c8ceb; color: #fff; }
+#keymap button.active { background: #f5a623; }
+#keymap .rules button, #keymap [data-close] { background: #444; }
+#keymap .buttons { display: flex; justify-content: flex-end; }

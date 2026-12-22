@@ -1,7 +1,7 @@
 // Copyright 2026 KasaParasol
 // SPDX-License-Identifier: Apache-2.0
 
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,7 +9,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import electron from 'electron';
 
 const root = path.resolve(import.meta.dirname, '../..');
-const work = fs.mkdtempSync(path.join(os.tmpdir(), 'rd-e2e-'));
+const work = fs.mkdtempSync(path.join(os.tmpdir(), 'lr-e2e-'));
 const PORT = 18080 + (process.argv[1].endsWith('tiles.js') ? 10 : 0); // each scenario on its own port
 const CHROME = ['C:/Program Files/Google/Chrome/Application/chrome.exe', 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'].find(fs.existsSync);
 const children = [];
@@ -97,14 +97,24 @@ export const resize = (client, width, height, deviceScaleFactor) =>
 /** Lines the host logged for injected input (--mock-display logs instead of injecting). */
 export const inputLog = (host) => host.log.split(/\r?\n/).filter((line) => line.startsWith('[input] ')).map((line) => line.slice(8));
 
-/** Starts the host, runs the scenario and cleans up. Sets the exit code. */
-export async function runScenario(scenario) {
+/**
+ * Starts the host, runs the scenario and cleans up. Sets the exit code.
+ * With `https`, the host gets a fresh self-signed certificate (Chrome is then
+ * started with --ignore-certificate-errors by the scenario).
+ */
+export async function runScenario(scenario, { https = false } = {}) {
   let host;
   try {
-    host = launch(electron, ['.', `--port=${PORT}`, '--host=127.0.0.1', `--remote-debugging-port=${PORT + 1}`, '--auto-approve', `--data-dir=${path.join(work, 'host')}`, '--mock-display']);
-    await until('host listening', () => host.log.includes('listening on port'));
+    let tls = ['--http'];
+    if (https) {
+      const certs = path.join(work, 'certs');
+      execFileSync('pwsh', ['-NoProfile', '-File', path.join(root, 'scripts', 'generate-cert.ps1'), '-OutDir', certs]);
+      tls = [`--cert-dir=${certs}`];
+    }
+    host = launch(electron, ['.', `--port=${PORT}`, '--host=127.0.0.1', `--remote-debugging-port=${PORT + 1}`, '--auto-approve', `--data-dir=${path.join(work, 'host')}`, '--mock-display', ...tls]);
+    await until('host listening', () => host.log.includes(`listening on ${https ? 'https' : 'http'} port`));
     const ui = await attach('host window', PORT + 1, (page) => page.url.includes('/src/ui/'));
-    await scenario({ host, ui, url: `http://127.0.0.1:${PORT}/`, dataDirectory: path.join(work, 'host') });
+    await scenario({ host, ui, url: `${https ? 'https' : 'http'}://127.0.0.1:${PORT}/`, dataDirectory: path.join(work, 'host') });
     console.log('OK');
     if (process.env.SHOW_HOST_LOG) console.log('--- host log ---\n' + host.log);
   } catch (error) {

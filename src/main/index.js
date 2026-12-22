@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, Tray } from 'electron';
+import { createPrivateKey, X509Certificate } from 'node:crypto';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
@@ -16,7 +18,7 @@ import { SessionManager } from './sessions.js';
 import { Settings } from './settings.js';
 import { createStreamOpener } from './stream-window.js';
 
-const TITLE = 'RemoteDesktop';
+const TITLE = 'LiteRemote';
 const { values: options } = parseArgs({
   args: process.argv.slice(app.isPackaged ? 1 : 2),
   strict: false,
@@ -26,6 +28,9 @@ const { values: options } = parseArgs({
     'mock-display': { type: 'boolean', default: false },  // development: stream test pictures, log input instead of injecting it
     'auto-approve': { type: 'boolean', default: false },  // development: approve with control, no dialog
     'data-dir': { type: 'string' },
+    'cert-dir': { type: 'string' },                       // server.crt and server.key; default: <app>/certs
+    http: { type: 'boolean', default: false },            // plain http even with a certificate
+    hidden: { type: 'boolean', default: false },          // start in the notification area only
   },
 });
 const root = app.getAppPath();
@@ -71,17 +76,19 @@ async function main() {
   });
   const sessions = new SessionManager({ registry, monitors, openStream, approve, input, clipboard: clipboardSync });
 
-  const server = new HttpServer(path.join(root, 'src', 'client'));
+  const tls = loadCertificate();
+  const server = new HttpServer(path.join(root, 'src', 'client'), { tls });
   server.on('connection', (socket) => sessions.attach(socket, socket._socket.remoteAddress));
   const port = await server.listen(Number(options.port), options.host);
 
   const state = async () => ({
     urls: await Promise.all(lanAddresses().map(async (address) => {
-      const url = `http://${address}:${port}/`;
+      const url = `${server.protocol}://${address}:${port}/`;
       return { url, qr: await QRCode.toDataURL(url, { margin: 1, width: 180 }) };
     })),
     clients: sessions.list(),
     settings: settings.values,
+    certificate: tls ? { fingerprint: tls.fingerprint, validTo: tls.validTo } : null,
   });
   const publish = async () => {
     toWindow('state', await state());
@@ -97,7 +104,7 @@ async function main() {
     applySettings();
   });
 
-  createWindow();
+  createWindow(!options.hidden);
   createTray();
   app.on('second-instance', showWindow);
   app.on('window-all-closed', () => {}); // stream windows come and go; quitting is explicit
@@ -107,7 +114,26 @@ async function main() {
     input.stop();
     clipboardSync.stop();
   });
-  console.log(`listening on port ${port}`);
+  console.log(`listening on ${server.protocol} port ${port}`);
+}
+
+/** The certificate from scripts/generate-cert.ps1, if there is one and --http is not given. */
+function loadCertificate() {
+  if (options.http) return null;
+  const directory = path.resolve(options['cert-dir'] ?? path.join(root, 'certs'));
+  let cert;
+  let key;
+  try {
+    cert = fs.readFileSync(path.join(directory, 'server.crt'));
+    key = fs.readFileSync(path.join(directory, 'server.key'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw new Error(`証明書を読み込めませんでした（${directory}）: ${error.message}`);
+  }
+  const x509 = new X509Certificate(cert);
+  if (!x509.checkPrivateKey(createPrivateKey(key))) throw new Error(`${directory} の server.crt と server.key が対応していません`);
+  if (new Date(x509.validTo) < new Date()) console.warn(`the certificate expired on ${x509.validTo}; run scripts/generate-cert.ps1 -Force`);
+  return { cert, key, fingerprint: x509.fingerprint256, validTo: x509.validTo };
 }
 
 /** Asks the user at the PC; resolves to null (rejected) or { control }. */
@@ -153,8 +179,9 @@ function lanAddresses() {
     .map(({ address }) => address);
 }
 
-function createWindow() {
+function createWindow(show) {
   window = new BrowserWindow({
+    show,
     width: 560,
     height: 760,
     title: TITLE,

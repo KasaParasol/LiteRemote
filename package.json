@@ -1,5 +1,6 @@
 {
-  "name": "remote-desktop",
+  "name": "lite-remote",
+  "productName": "LiteRemote",
   "version": "0.1.0",
   "private": true,
   "description": "View and control this Windows PC's displays from any browser on the LAN",
@@ -12,6 +13,7 @@
     "start": "electron .",
     "test": "node --test test/*.test.js",
     "build:native": "pwsh -NoProfile -File scripts/build-native.ps1",
+    "cert": "pwsh -NoProfile -File scripts/generate-cert.ps1",
     "test:e2e": "node test/e2e/run.js",
     "diagnose:encoder": "node scripts/diagnose-encoder.js"
   },

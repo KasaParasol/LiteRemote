@@ -2,3 +2,7 @@ node_modules/
 build/
 dist/
 *.log
+# certificates and keys made by scripts/generate-cert.ps1
+certs/
+*.key
+*.pfx

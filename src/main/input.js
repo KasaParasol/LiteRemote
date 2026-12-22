@@ -63,6 +63,8 @@ export function toCommand(monitor, message) {
     }
     case 'text':
       return typeof a === 'string' && a.length > 0 && a.length <= MAX_TEXT ? `text ${Buffer.from(a, 'utf8').toString('hex')}` : null;
+    case 'mask':
+      return 'mask';
     case 'release':
       return 'release';
     default:

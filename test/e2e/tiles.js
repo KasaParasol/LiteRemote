@@ -33,7 +33,7 @@ const BANDS = `(() => {
   const column = canvas.getContext('2d').getImageData(1500, 400, 1, canvas.height - 400).data;
   const flips = [];
   for (let y = 1; y < canvas.height - 400; y++) if ((column[y * 4] > 128) !== (column[(y - 1) * 4] > 128)) flips.push(y);
-  return flips;
+  return { flips, light: column[0] > 128 };
 })()`;
 
 /** The audio that has arrived so far. */
@@ -43,7 +43,9 @@ const choose = (page, id, value) =>
   page.evaluate(`(() => { const s = document.getElementById('${id}') ?? document.querySelector('[name=${id}]'); s.value = '${value}'; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
 
 await runScenario(async ({ host, url, ui, dataDirectory }) => {
-  const client = await openChrome('client', url, ['--headless=new', '--window-size=1200,800']);
+  const client = await openChrome('client', url, ['--headless=new', '--window-size=1200,800', '--ignore-certificate-errors']);
+  assert.deepEqual(await client.evaluate('[location.protocol, isSecureContext]'), ['https:', true]);
+  assert.match(await ui.evaluate('document.getElementById("certificate").textContent'), /https 配信中.*([0-9A-F]{2}:){31}[0-9A-F]{2}/);
   await resize(client, 1000, 600, 2);
   await choose(client, 'method', 'tiles');
   await choose(client, 'chroma', '444');
@@ -73,14 +75,15 @@ await runScenario(async ({ host, url, ui, dataDirectory }) => {
 
   // Scrolling arrives as moves, and the client's copy stays exact.
   const scrolled = [];
-  for (let i = 0; i < 5; i++) {
-    const flips = await client.evaluate(BANDS);
+  for (let i = 0; i < 8; i++) {
+    const { flips, light } = await client.evaluate(BANDS);
     assert.ok(flips.length > 80, `bands must be visible: ${flips.length}`);
     assert.ok(flips.every((y) => (y - flips[0]) % 8 === 0), `bands must stay 8 rows high: ${flips.slice(0, 20)}`);
-    scrolled.push(flips[0]);
-    await sleep(150);
+    // The pattern repeats every 16 rows, i.e. every 4 frames: uneven waits keep it from looking still.
+    scrolled.push(`${flips[0]}${light ? 'L' : 'D'}`);
+    await sleep(100 + 17 * i);
   }
-  assert.ok(new Set(scrolled).size > 1, 'the bands must scroll');
+  assert.ok(new Set(scrolled).size > 1, `the bands must scroll: ${scrolled}`);
 
   const heard = await client.evaluate(AUDIO);
   await sleep(2500);
@@ -124,6 +127,23 @@ await runScenario(async ({ host, url, ui, dataDirectory }) => {
     document.getElementById('surface').focus();
   })()`);
   await until('soft keyboard', () => inputLog(host).includes(`text ${Buffer.from('日本語').toString('hex')}`) && inputLog(host).includes('key e 0 1'));
+
+  // Key assignments: Ctrl+Alt+W here is Ctrl+W on the host, without a stray Alt.
+  await client.evaluate('document.querySelector("[data-action=keymap]").click()');
+  assert.equal(await client.evaluate('document.getElementById("keymap").hidden'), false);
+  await choose(client, 'preset', '0');
+  assert.match(await client.evaluate('document.querySelector("#keymap .rules").innerText'), /Ctrl\+Alt\+W → Ctrl\+W/);
+  await client.evaluate('document.querySelector("#keymap [data-close]").click()');
+  const mapped = inputLog(host).length;
+  const keys = [['ControlLeft', 'Control', 17, 2], ['AltLeft', 'Alt', 18, 3], ['KeyW', 'w', 87, 3]];
+  for (const [code, key, windowsVirtualKeyCode, modifiers] of keys) await client.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', code, key, windowsVirtualKeyCode, modifiers });
+  for (const [code, key, windowsVirtualKeyCode, modifiers] of keys.reverse()) await client.send('Input.dispatchKeyEvent', { type: 'keyUp', code, key, windowsVirtualKeyCode, modifiers });
+  await until('shortcut mapped', () => {
+    const lines = inputLog(host).slice(mapped);
+    if (lines.join() === 'key 1d 0 1,key 38 0 1,mask,key 38 0 0,key 11 0 1,key 11 0 0,key 1d 0 0') return true;
+    throw new Error(JSON.stringify(lines));
+  });
+  assert.match(await client.evaluate('localStorage.getItem("keymap")'), /KeyW/);
 
   // Clipboard: the host's text arrives at once; text from here reaches the host.
   assert.equal(await client.evaluate('document.getElementById("clipboard-text").value'), 'mock clipboard');
@@ -199,4 +219,4 @@ await runScenario(async ({ host, url, ui, dataDirectory }) => {
   await client.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 750, y: 50 + 100 * 0.3125 });
   await until('pointer on the second monitor', () => inputLog(host).includes('move 2400 100'));
   void dataDirectory;
-});
+}, { https: true });

@@ -42,6 +42,12 @@ inline void Check(HRESULT hr, const char* what)
     throw std::runtime_error(text);
 }
 
+/// The display asked for is not part of the desktop (any more).
+struct DisplayGone : std::runtime_error
+{
+    DisplayGone() : std::runtime_error("display not found") {}
+};
+
 struct Rect
 {
     int Left = 0, Top = 0, Right = 0, Bottom = 0;
@@ -125,7 +131,23 @@ inline ComPtr<ID3D11Texture2D> CreatePicture(ID3D11Device* device, UINT width, U
 class DisplaySource : public Source
 {
 public:
-    explicit DisplaySource(const RECT& place) : m_place(place) { Open(); }
+    explicit DisplaySource(const RECT& place) : m_place(place)
+    {
+        try
+        {
+            Open();
+        }
+        catch (const DisplayGone&)
+        {
+            throw;
+        }
+        catch (const std::exception& error)
+        {
+            // Started while the screen is locked: Update keeps trying.
+            std::cerr << error.what() << "; waiting" << std::endl;
+            m_failures = 1;
+        }
+    }
 
     ID3D11Texture2D* Picture() override { return m_picture.Get(); }
     ID3D11Device* Device() override { return m_d3d.Get(); }
@@ -161,17 +183,27 @@ public:
 private:
     bool Reopen()
     {
-        Sleep(50);
+        Sleep(m_failures > 20 ? 250 : 50);
         try
         {
             Open();
+            if (m_failures > 0) std::cerr << "capturing again" << std::endl;
+            m_failures = 0;
             return true;
         }
-        catch (const std::exception&)
+        catch (const DisplayGone&)
         {
-            // A locked screen comes back; a display that has been removed does not.
+            // A display that has been removed does not come back; one switching modes does.
             if (m_goneSince == 0) m_goneSince = Now();
             else if (Now() - m_goneSince > 3000) throw;
+            return false;
+        }
+        catch (const std::exception& error)
+        {
+            // The lock screen, a UAC prompt and the sign-in screen are on the secure
+            // desktop, which only SYSTEM may capture: wait until it is gone.
+            m_goneSince = 0;
+            if (m_failures++ == 0) std::cerr << error.what() << "; waiting" << std::endl;
             return false;
         }
     }
@@ -208,7 +240,7 @@ private:
                 }
             }
         }
-        if (!bestOutput) throw std::runtime_error("display not found");
+        if (!bestOutput) throw DisplayGone();
 
         // The device is kept while the adapter stays the same, so that the
         // textures built on it survive a lock screen or a UAC prompt.
@@ -228,6 +260,8 @@ private:
         m_fresh = true;
         m_goneSince = 0;
     }
+
+    int m_failures = 0;
 
     void Copy(IDXGIResource* resource, const DXGI_OUTDUPL_FRAME_INFO& info, Changes& changes)
     {
