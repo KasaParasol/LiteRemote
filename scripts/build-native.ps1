@@ -1,0 +1,37 @@
+# Copyright 2026 KasaParasol
+# SPDX-License-Identifier: Apache-2.0
+
+# Builds tilecast.exe and inputctl.exe into .\build. Does not install anything.
+# Needs Visual Studio 2022 (C++) and the Windows SDK.
+$ErrorActionPreference = 'Stop'
+$root  = Split-Path $PSScriptRoot -Parent
+$build = Join-Path $root 'build'
+$obj   = Join-Path $build 'obj'
+
+$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+$vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+if (-not $vs) { throw 'Visual Studio with the C++ tools was not found' }
+
+function Invoke-Checked([string]$what, [scriptblock]$command) {
+    & $command
+    if ($LASTEXITCODE -ne 0) { throw "$what failed (exit code $LASTEXITCODE)" }
+}
+
+New-Item -ItemType Directory -Force "$obj\tilecast", "$obj\inputctl" | Out-Null
+
+# Import the compiler environment.
+cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
+    if ($_ -match '^(INCLUDE|LIB|LIBPATH|PATH)=(.*)$') { Set-Item "env:$($Matches[1])" $Matches[2] }
+}
+
+$common = '/nologo', '/std:c++17', '/EHsc', '/O2', '/MT', '/W4', '/Zi', '/DUNICODE', '/D_UNICODE', '/DWIN32_LEAN_AND_MEAN'
+
+Invoke-Checked 'Compiling tilecast' {
+    cl @common "/Fo$obj\tilecast\" "/Fd$obj\tilecast\" "$root\native\tilecast\tilecast.cpp" "/Fe$build\tilecast.exe" `
+        /link /INCREMENTAL:NO "/PDB:$obj\tilecast.pdb" d3d11.lib dxgi.lib d3dcompiler.lib ole32.lib oleaut32.lib windowscodecs.lib user32.lib winmm.lib
+}
+Invoke-Checked 'Compiling inputctl' {
+    cl @common "/Fo$obj\inputctl\" "/Fd$obj\inputctl\" "$root\native\inputctl\inputctl.cpp" "/Fe$build\inputctl.exe" `
+        /link /INCREMENTAL:NO "/PDB:$obj\inputctl.pdb" user32.lib
+}
+Write-Host "Built $build\tilecast.exe and $build\inputctl.exe"

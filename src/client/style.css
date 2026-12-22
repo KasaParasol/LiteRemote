@@ -1,0 +1,40 @@
+/* Copyright 2026 KasaParasol */
+/* SPDX-License-Identifier: Apache-2.0 */
+html, body { margin: 0; height: 100%; background: #000; color: #fff; font: 16px/1.6 system-ui, sans-serif; overflow: hidden; }
+[hidden] { display: none !important; }
+#screen, #tiles { position: fixed; left: 0; top: 0; transform-origin: 0 0; background: #000; }
+body.tiles #screen { opacity: 0; }
+body:not(.tiles) :is(#tiles, #pointer) { display: none; }
+#pointer { position: fixed; left: 0; top: 0; transform-origin: 0 0; pointer-events: none; }
+#surface { position: fixed; inset: 0; touch-action: none; outline: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+/* Focusable for soft keyboards, but out of sight. */
+#ime, #copy-buffer { position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; opacity: 0; border: 0; padding: 0; resize: none; font-size: 16px; }
+
+#panel { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 20px; padding: 24px; text-align: center; background: #000b; }
+#start { font: inherit; font-size: 20px; padding: 18px 32px; border: 0; border-radius: 12px; background: #3c8ceb; color: #fff; }
+#options { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px 24px; }
+#options label { display: grid; gap: 4px; }
+select { font: inherit; padding: 6px; max-width: 80vw; }
+#audio { width: 20px; height: 20px; vertical-align: -4px; }
+#status { min-height: 1.6em; margin: 0; }
+.streaming #panel { display: none; }
+body:not(.streaming) :is(#handle, #toolbar, #clipboard) { display: none !important; }
+
+.tool { font: inherit; font-size: 15px; min-width: 44px; height: 40px; padding: 0 10px; border: 1px solid #fff4; border-radius: 8px; background: #222d; color: #fff; touch-action: manipulation; }
+.tool.active { background: #3c8ceb; border-color: #3c8ceb; }
+#handle { position: fixed; top: max(6px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); opacity: .55; }
+#handle:hover, #handle:focus-visible { opacity: 1; }
+#toolbar { position: fixed; top: max(52px, calc(env(safe-area-inset-top) + 46px)); left: 50%; transform: translateX(-50%); max-width: calc(100vw - 16px);
+  display: grid; gap: 6px; padding: 8px; border-radius: 12px; background: #111e; box-shadow: 0 4px 16px #0008; }
+#toolbar .row { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; align-items: center; }
+#toolbar select { height: 40px; padding: 0 6px; border-radius: 8px; }
+#view-only { margin: 0; font-size: 13px; text-align: center; opacity: .8; }
+body.control #view-only, body:not(.control) .control-only { display: none !important; }
+#clipboard-badge { color: #f5a623; font-size: 10px; vertical-align: top; }
+
+#clipboard { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(520px, calc(100vw - 32px)); display: grid; gap: 8px;
+  padding: 16px; border-radius: 12px; background: #1b1b1b; box-shadow: 0 8px 32px #000c; }
+#clipboard-text { height: 30vh; font: 14px/1.5 ui-monospace, monospace; background: #000; color: #fff; border: 1px solid #fff4; border-radius: 6px; padding: 8px; }
+#clipboard .buttons { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+#clipboard button { font: inherit; padding: 6px 14px; border-radius: 8px; border: 0; background: #3c8ceb; color: #fff; }
+#clipboard #clipboard-close { background: #444; }

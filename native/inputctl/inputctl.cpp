@@ -1,0 +1,211 @@
+// Copyright 2026 KasaParasol
+// SPDX-License-Identifier: Apache-2.0
+
+// inputctl: injects mouse and keyboard input into the interactive desktop.
+//
+// stdin, one command per line; the process exits when stdin closes:
+//   move <x> <y>                    pointer to these desktop coordinates (physical pixels)
+//   button <0-4> <0|1>              left, middle, right, back, forward; up or down
+//   wheel <vertical> <horizontal>   120 per notch; positive scrolls up / right
+//   key <scancode> <extended 0|1> <0|1>   up or down
+//   text <hex of UTF-8>             types the characters, whatever the keyboard layout
+//   release                         lets go of every key and button still held
+//
+// stdout: "ready" once started. Problems are reported on stderr.
+//
+// Windows does not let a normal process send input to elevated windows, the UAC
+// prompt or the lock screen; such input is dropped.
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <iostream>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+static bool g_warned = false;
+
+static void Send(std::vector<INPUT>& inputs)
+{
+    if (inputs.empty()) return;
+    const UINT sent = SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT));
+    if (sent != inputs.size() && !g_warned)
+    {
+        // Typically an elevated window has the focus, or the secure desktop is shown.
+        std::cerr << "SendInput was blocked (error " << GetLastError() << ")" << std::endl;
+        g_warned = true;
+    }
+    else if (sent == inputs.size()) g_warned = false;
+    inputs.clear();
+}
+
+static INPUT Mouse(DWORD flags, LONG dx = 0, LONG dy = 0, DWORD data = 0)
+{
+    INPUT input = {};
+    input.type = INPUT_MOUSE;
+    input.mi.dx = dx;
+    input.mi.dy = dy;
+    input.mi.mouseData = data;
+    input.mi.dwFlags = flags;
+    return input;
+}
+
+static INPUT Key(WORD scan, DWORD flags, WORD vk = 0)
+{
+    INPUT input = {};
+    input.type = INPUT_KEYBOARD;
+    input.ki.wVk = vk;
+    input.ki.wScan = scan;
+    input.ki.dwFlags = flags;
+    return input;
+}
+
+class Injector
+{
+public:
+    void Move(int x, int y)
+    {
+        // Absolute coordinates span the whole virtual desktop as 0..65535.
+        const int left = GetSystemMetrics(SM_XVIRTUALSCREEN), top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        const int width = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN)), height = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        const LONG dx = static_cast<LONG>(((x - left) + 0.5) * 65536.0 / width);
+        const LONG dy = static_cast<LONG>(((y - top) + 0.5) * 65536.0 / height);
+        m_inputs.push_back(Mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, dx, dy));
+        Send(m_inputs);
+    }
+
+    void Button(int button, bool down)
+    {
+        static const DWORD flags[5][2] = {
+            { MOUSEEVENTF_LEFTUP, MOUSEEVENTF_LEFTDOWN },
+            { MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MIDDLEDOWN },
+            { MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_RIGHTDOWN },
+            { MOUSEEVENTF_XUP, MOUSEEVENTF_XDOWN },
+            { MOUSEEVENTF_XUP, MOUSEEVENTF_XDOWN },
+        };
+        if (button < 0 || button > 4) return;
+        if (down) m_buttons.insert(button);
+        else if (!m_buttons.erase(button)) return;  // never pressed here
+        const DWORD data = button == 3 ? XBUTTON1 : button == 4 ? XBUTTON2 : 0;
+        m_inputs.push_back(Mouse(flags[button][down ? 1 : 0], 0, 0, data));
+        Send(m_inputs);
+    }
+
+    void Wheel(int vertical, int horizontal)
+    {
+        if (vertical) m_inputs.push_back(Mouse(MOUSEEVENTF_WHEEL, 0, 0, static_cast<DWORD>(vertical)));
+        if (horizontal) m_inputs.push_back(Mouse(MOUSEEVENTF_HWHEEL, 0, 0, static_cast<DWORD>(horizontal)));
+        Send(m_inputs);
+    }
+
+    void KeyStroke(int scan, bool extended, bool down)
+    {
+        if (scan <= 0 || scan > 0xFF) return;
+        const int id = scan | (extended ? 0x100 : 0);
+        if (down) m_keys.insert(id);
+        else if (!m_keys.erase(id)) return;
+        m_inputs.push_back(Key(static_cast<WORD>(scan), KEYEVENTF_SCANCODE | (extended ? KEYEVENTF_EXTENDEDKEY : 0) | (down ? 0 : KEYEVENTF_KEYUP)));
+        Send(m_inputs);
+    }
+
+    void Text(const std::string& utf8)
+    {
+        const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+        if (length <= 0) return;
+        std::wstring text(length, L'\0');
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), static_cast<int>(utf8.size()), text.data(), length);
+        for (size_t i = 0; i < text.size(); i++)
+        {
+            const wchar_t c = text[i];
+            if (c == L'\r' && i + 1 < text.size() && text[i + 1] == L'\n') continue;
+            if (c == L'\n' || c == L'\r')
+            {
+                // Applications expect a real Enter key, not a character.
+                m_inputs.push_back(Key(0x1C, KEYEVENTF_SCANCODE));
+                m_inputs.push_back(Key(0x1C, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP));
+                continue;
+            }
+            m_inputs.push_back(Key(c, KEYEVENTF_UNICODE));
+            m_inputs.push_back(Key(c, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+        }
+        Send(m_inputs);
+    }
+
+    void Release()
+    {
+        for (int id : std::set<int>(m_keys)) KeyStroke(id & 0xFF, (id & 0x100) != 0, false);
+        for (int button : std::set<int>(m_buttons)) Button(button, false);
+    }
+
+private:
+    std::vector<INPUT> m_inputs;
+    std::set<int> m_keys;     // scancode | 0x100 if extended
+    std::set<int> m_buttons;
+};
+
+static std::string FromHex(const std::string& hex)
+{
+    std::string out;
+    for (size_t i = 0; i + 1 < hex.size(); i += 2)
+    {
+        const int value = std::stoi(hex.substr(i, 2), nullptr, 16);
+        out.push_back(static_cast<char>(value));
+    }
+    return out;
+}
+
+int main()
+{
+    // Physical pixels everywhere, whatever the scaling of each display.
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    Injector injector;
+    std::cout << "ready" << std::endl;
+    std::string line;
+    while (std::getline(std::cin, line))
+    {
+        try
+        {
+            std::istringstream input(line);
+            std::string command;
+            input >> command;
+            if (command == "move")
+            {
+                int x, y;
+                if (input >> x >> y) injector.Move(x, y);
+            }
+            else if (command == "button")
+            {
+                int button, down;
+                if (input >> button >> down) injector.Button(button, down != 0);
+            }
+            else if (command == "wheel")
+            {
+                int vertical, horizontal;
+                if (input >> vertical >> horizontal) injector.Wheel(vertical, horizontal);
+            }
+            else if (command == "key")
+            {
+                int scan, extended, down;
+                if (input >> std::hex >> scan >> std::dec >> extended >> down) injector.KeyStroke(scan, extended != 0, down != 0);
+            }
+            else if (command == "text")
+            {
+                std::string hex;
+                if (input >> hex) injector.Text(FromHex(hex));
+            }
+            else if (command == "release") injector.Release();
+        }
+        catch (const std::exception& error)
+        {
+            std::cerr << error.what() << std::endl;
+        }
+    }
+    injector.Release();
+    return 0;
+}

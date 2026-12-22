@@ -1,0 +1,82 @@
+<!doctype html>
+<!-- Copyright 2026 KasaParasol -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>RemoteDesktop</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <video id="screen" playsinline autoplay></video>
+  <canvas id="tiles"></canvas>
+  <canvas id="pointer" hidden></canvas>
+  <div id="surface" tabindex="-1"></div>
+  <textarea id="ime" aria-label="キーボード入力" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
+  <textarea id="copy-buffer" aria-hidden="true" tabindex="-1"></textarea>
+
+  <button id="handle" class="tool" hidden aria-label="メニュー">☰</button>
+  <div id="toolbar" hidden>
+    <div class="row">
+      <select id="monitor-switch" aria-label="ディスプレイ"></select>
+      <button class="tool control-only" data-action="keyboard" title="キーボード">⌨</button>
+      <button class="tool control-only" data-action="clipboard" title="クリップボード">📋<span id="clipboard-badge" hidden>●</span></button>
+      <button class="tool" data-action="zoom" title="拡大を元に戻す">全体</button>
+      <button class="tool" data-action="fullscreen" title="フルスクリーン">⛶</button>
+      <button class="tool" data-action="disconnect">切断</button>
+    </div>
+    <div class="row control-only">
+      <button class="tool" data-modifier="ControlLeft">Ctrl</button>
+      <button class="tool" data-modifier="AltLeft">Alt</button>
+      <button class="tool" data-modifier="ShiftLeft">Shift</button>
+      <button class="tool" data-modifier="MetaLeft">Win</button>
+      <button class="tool" data-key="Escape">Esc</button>
+      <button class="tool" data-key="Tab">Tab</button>
+      <button class="tool" data-key="ArrowLeft">←</button>
+      <button class="tool" data-key="ArrowUp">↑</button>
+      <button class="tool" data-key="ArrowDown">↓</button>
+      <button class="tool" data-key="ArrowRight">→</button>
+      <button class="tool" data-key="Delete">Del</button>
+    </div>
+    <p id="view-only">表示のみ（ホスト PC で操作が許可されていません）</p>
+  </div>
+
+  <div id="clipboard" hidden>
+    <label for="clipboard-text">クリップボード（テキスト）</label>
+    <textarea id="clipboard-text" placeholder="PC でコピーした文字がここに届きます。PC に送りたい文字はここに貼り付けてください。"></textarea>
+    <div class="buttons">
+      <button id="clipboard-copy">この端末にコピー</button>
+      <button id="clipboard-send">PC に送る</button>
+      <button id="clipboard-close">閉じる</button>
+    </div>
+  </div>
+
+  <div id="panel">
+    <button id="start">タップして接続</button>
+    <div id="options">
+      <label>ディスプレイ
+        <select id="monitor"></select>
+      </label>
+      <label>接続方式
+        <select id="method">
+          <option value="tiles">差分（文書・コード・Web 向け）</option>
+          <option value="video">動画（動画・ゲーム向け）</option>
+        </select>
+      </label>
+      <label id="chroma-option">色の細かさ
+        <select id="chroma">
+          <option value="444">4:4:4（文字がくっきり）</option>
+          <option value="422">4:2:2</option>
+          <option value="420">4:2:0（通信量が最少）</option>
+        </select>
+      </label>
+    </div>
+    <label><input id="audio" type="checkbox"> PC の音声もこの端末で再生する</label>
+    <p id="status" role="status"></p>
+  </div>
+  <script type="module" src="/client.js"></script>
+</body>
+</html>

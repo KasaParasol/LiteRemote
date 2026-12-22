@@ -1,0 +1,393 @@
+// Copyright 2026 KasaParasol
+// SPDX-License-Identifier: Apache-2.0
+
+import { InputController } from './input.js';
+import { hmacSha256 } from './sha256.js';
+import { TileView } from './tiles.js';
+import { Viewport } from './viewport.js';
+
+const $ = (id) => document.getElementById(id);
+const root = document.documentElement;
+const body = document.body;
+const video = $('screen');
+const viewport = new Viewport([video, $('tiles')]);
+const tiles = new TileView($('tiles'), $('pointer'), viewport, $('surface'));
+const CLIPBOARD_CHUNK = 32_000;
+
+const ERRORS = {
+  'no-monitor': 'ホスト PC にディスプレイが見つかりません',
+  'capture-source-not-found': 'ホスト PC の画面を取り込めませんでした',
+  'too-many-clients': '登録できる端末の上限に達しています',
+};
+
+// The host ties the approval to this id and to the key it hands out, so both
+// have to survive reloads. (crypto.randomUUID is unavailable on plain http.)
+function clientId() {
+  let id = localStorage.getItem('clientId');
+  if (!id) {
+    id = [...crypto.getRandomValues(new Uint8Array(16))].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+    localStorage.setItem('clientId', id);
+  }
+  return id;
+}
+
+let socket = null;
+let peer = null;
+let inputChannel = null;
+let epoch = 0;
+let nonce = null;    // the host's challenge for this connection
+let active = false;  // the user started and the host has not turned us away
+let control = false; // the host allows keyboard, mouse and clipboard
+let retryTimer;
+let sentHello = '';
+let incomingClipboard = '';
+
+const input = new InputController({
+  surface: $('surface'),
+  viewport,
+  ime: $('ime'),
+  send: (message) => {
+    if (inputChannel?.readyState === 'open') inputChannel.send(JSON.stringify(message));
+  },
+  onPointerKind: (mouse) => tiles.setLocalPointer(mouse),
+  onSticky: (codes) => {
+    for (const button of document.querySelectorAll('[data-modifier]')) button.classList.toggle('active', codes.has(button.dataset.modifier));
+  },
+  onPaste: (text) => sendClipboard(text),
+});
+
+const requestFullscreen = root.requestFullscreen ?? root.webkitRequestFullscreen;
+const exitFullscreen = document.exitFullscreen ?? document.webkitExitFullscreen;
+const fullscreenElement = () => document.fullscreenElement ?? document.webkitFullscreenElement;
+
+function setStatus(text) {
+  $('status').textContent = text;
+}
+
+function showPanel(text) {
+  body.classList.remove('streaming');
+  input.setEnabled(false);
+  tiles.stop();
+  setStatus(text);
+}
+
+async function begin() {
+  // Phones need fullscreen to get rid of the browser bars; elsewhere it is optional.
+  if (requestFullscreen && !fullscreenElement() && matchMedia('(pointer: coarse)').matches) {
+    await requestFullscreen.call(root, { navigationUI: 'hide' }).catch(() => {});
+  }
+  active = true;
+  connect();
+}
+
+// ------------------------------------------------------------- signaling
+
+function connect() {
+  clearTimeout(retryTimer);
+  socket?.close();
+  setStatus('接続しています…');
+  const current = new WebSocket(`ws://${location.host}/ws`);
+  socket = current;
+  nonce = null;
+  sentHello = '';
+  current.onmessage = ({ data }) => {
+    if (socket === current) onMessage(JSON.parse(data));
+  };
+  current.onclose = () => {
+    if (socket !== current) return;
+    closePeer();
+    if (!active) return;
+    showPanel('ホストとの接続が切れました。再接続しています…');
+    retryTimer = setTimeout(connect, 2000);
+  };
+}
+
+function send(message) {
+  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+}
+
+function options() {
+  return {
+    monitor: localStorage.getItem('monitor') || undefined,
+    audio: $('audio').checked,
+    method: $('method').value,
+    chroma: Number($('chroma').value),
+  };
+}
+
+function sendHello({ force = false } = {}) {
+  const state = JSON.stringify(options());
+  if (!active || !nonce || (state === sentHello && !force)) return;
+  sentHello = state;
+  const key = localStorage.getItem('key');
+  send({ type: 'hello', clientId: clientId(), proof: key ? hmacSha256(key, nonce) : undefined, ...options(), userAgent: navigator.userAgent });
+}
+
+function stop(text) {
+  active = false;
+  closePeer();
+  socket?.close();
+  showPanel(text);
+}
+
+async function onMessage(message) {
+  switch (message.type) {
+    case 'challenge':
+      nonce = String(message.nonce);
+      sendHello({ force: true });
+      break;
+    case 'status':
+      setStatus(message.state === 'approval' ? 'ホスト PC で接続を許可してください' : '画面を準備しています…');
+      break;
+    case 'monitors':
+      showMonitors(message.monitors, message.current);
+      break;
+    case 'control':
+      control = message.allowed === true;
+      body.classList.toggle('control', control);
+      input.setEnabled(control && body.classList.contains('streaming'));
+      if (!control) $('clipboard').hidden = true;
+      break;
+    case 'offer':
+      await answer(message);
+      break;
+    case 'ice':
+      if (message.epoch === epoch) await peer?.addIceCandidate(message.candidate);
+      break;
+    case 'rejected':
+      stop('ホストで接続が拒否されました');
+      break;
+    case 'forgotten':
+      localStorage.removeItem('key');
+      stop('ホストで登録が解除されました');
+      break;
+    case 'replaced':
+      stop('同じブラウザの別のタブで接続されました');
+      break;
+    case 'error':
+      stop(ERRORS[message.message] ?? `エラー: ${message.message}`);
+      break;
+  }
+}
+
+function showMonitors(monitors, current) {
+  const entries = monitors.map(({ id, name, width, height, primary }) =>
+    new Option(`${name}（${width}×${height}${primary ? '・メイン' : ''}）`, id));
+  for (const select of [$('monitor'), $('monitor-switch')]) {
+    select.replaceChildren(...entries.map((option) => option.cloneNode(true)));
+    select.value = current ?? '';
+  }
+}
+
+// ---------------------------------------------------------------- WebRTC
+
+function closePeer() {
+  if (peer) peer.onconnectionstatechange = null;
+  peer?.close();
+  peer = null;
+  inputChannel = null;
+}
+
+function play() {
+  video.play().catch(() => {
+    video.muted = true; // autoplay with sound was refused; keep the picture at least
+    video.play().catch(() => {});
+  });
+}
+
+// Phones dim the screen unless a video plays, and the wake lock API needs https.
+// So while rectangles are drawn, an empty video plays behind them.
+function keepAwakeStream() {
+  const canvas = document.createElement('canvas');
+  const context = canvas.getContext('2d');
+  const stream = canvas.captureStream();
+  const timer = setInterval(() => {
+    if (video.srcObject === stream) context.fillRect(0, 0, 1, 1);
+    else clearInterval(timer);
+  }, 1000);
+  context.fillRect(0, 0, 1, 1);
+  return stream;
+}
+
+/** Tells the host how long pictures wait here before they are shown. */
+let waited = { delay: 0, count: 0 };
+setInterval(async () => {
+  if (peer?.connectionState !== 'connected') return;
+  for (const report of (await peer.getStats()).values()) {
+    if (report.type !== 'inbound-rtp' || report.kind !== 'video') continue;
+    const now = { delay: report.jitterBufferDelay + report.totalDecodeTime, count: report.jitterBufferEmittedCount };
+    if (now.count > waited.count) {
+      send({ type: 'stats', epoch, waitMs: Math.round((1000 * (now.delay - waited.delay)) / (now.count - waited.count)) });
+    }
+    waited = now;
+  }
+}, 2000);
+
+video.addEventListener('resize', () => {
+  if (!body.classList.contains('tiles') && video.videoWidth) viewport.setContent(video.videoWidth, video.videoHeight);
+});
+
+async function answer(offer) {
+  closePeer();
+  const current = new RTCPeerConnection();
+  peer = current;
+  epoch = offer.epoch;
+
+  body.classList.toggle('tiles', Boolean(offer.tiles));
+  if (offer.tiles) {
+    tiles.reset(offer.tiles);
+    viewport.setContent(offer.tiles.width, offer.tiles.height);
+  }
+  current.ondatachannel = ({ channel }) => {
+    if (channel.label === 'input') attachInput(channel);
+    else if (offer.tiles) tiles.attach(channel);
+  };
+  video.srcObject = offer.tiles ? keepAwakeStream() : null;
+
+  current.onicecandidate = ({ candidate }) => {
+    if (candidate) send({ type: 'ice', epoch: offer.epoch, candidate });
+  };
+  current.ontrack = ({ track, streams, receiver }) => {
+    receiver.jitterBufferTarget = 0; // a remote desktop needs low latency more than smoothness
+    if (offer.tiles) video.srcObject.addTrack(track);
+    else if (video.srcObject !== streams[0]) video.srcObject = streams[0];
+    play();
+  };
+  if (offer.tiles) play();
+  current.onconnectionstatechange = () => {
+    if (current.connectionState === 'connected') {
+      setStatus('');
+      body.classList.add('streaming');
+      input.setEnabled(control);
+      $('surface').focus({ preventScroll: true });
+    } else if (current.connectionState === 'failed') {
+      sendHello({ force: true });
+    }
+  };
+
+  // Must be the first await: ICE candidates arriving meanwhile then queue behind it.
+  await current.setRemoteDescription({ type: 'offer', sdp: offer.sdp });
+  const description = await current.createAnswer();
+  // Opus defaults to mono speech; ask the host for stereo music quality.
+  description.sdp = description.sdp.replace(/(a=fmtp:\d+ .*minptime=.*)/g, '$1;stereo=1;sprop-stereo=1;maxaveragebitrate=192000');
+  await current.setLocalDescription(description);
+  if (peer === current) send({ type: 'answer', epoch: offer.epoch, sdp: current.localDescription.sdp });
+}
+
+/** The encrypted channel for input; the host sends the key and its clipboard through it. */
+function attachInput(channel) {
+  inputChannel = channel;
+  channel.onmessage = ({ data }) => {
+    const message = JSON.parse(data);
+    if (message.type === 'key' && /^[0-9a-f]{64}$/.test(message.key)) localStorage.setItem('key', message.key);
+    else if (message.type === 'clipboard' && typeof message.text === 'string') {
+      incomingClipboard += message.text;
+      if (message.more) return;
+      onHostClipboard(incomingClipboard);
+      incomingClipboard = '';
+    }
+  };
+}
+
+// ------------------------------------------------------------- clipboard
+
+/**
+ * Text copied on the host. Pages on plain http may only write to this device's
+ * clipboard right after a tap or key press, e.g. the Ctrl+C that caused this;
+ * otherwise the clipboard panel offers it.
+ */
+function onHostClipboard(text) {
+  $('clipboard-text').value = text;
+  if (copyHere(text, { quiet: true })) return;
+  $('clipboard-badge').hidden = false;
+}
+
+function copyHere(text, { quiet = false } = {}) {
+  if (navigator.clipboard && isSecureContext) {
+    navigator.clipboard.writeText(text).catch(() => !quiet && setStatus('コピーできませんでした'));
+    return true;
+  }
+  if (quiet && navigator.userActivation && !navigator.userActivation.isActive) return false;
+  const buffer = $('copy-buffer');
+  const focused = document.activeElement;
+  buffer.value = text;
+  buffer.select();
+  let copied = false;
+  try {
+    copied = document.execCommand('copy');
+  } catch {}
+  buffer.value = '';
+  focused?.focus?.({ preventScroll: true });
+  return copied;
+}
+
+function sendClipboard(text) {
+  if (!control || inputChannel?.readyState !== 'open') return;
+  for (let i = 0; i === 0 || i < text.length; i += CLIPBOARD_CHUNK) {
+    inputChannel.send(JSON.stringify(['clipboard', text.slice(i, i + CLIPBOARD_CHUNK), i + CLIPBOARD_CHUNK < text.length]));
+  }
+}
+
+$('clipboard-copy').onclick = () => {
+  if (copyHere($('clipboard-text').value)) $('clipboard-badge').hidden = true;
+};
+$('clipboard-send').onclick = () => {
+  sendClipboard($('clipboard-text').value);
+  $('clipboard').hidden = true;
+};
+$('clipboard-close').onclick = () => {
+  $('clipboard').hidden = true;
+  $('surface').focus({ preventScroll: true });
+};
+
+// ---------------------------------------------------------------- toolbar
+
+$('handle').hidden = false;
+$('handle').onclick = () => ($('toolbar').hidden = !$('toolbar').hidden);
+// Tapping a tool must not take the focus from the soft keyboard.
+$('toolbar').addEventListener('pointerdown', (event) => event.target.closest('button') && event.preventDefault());
+$('toolbar').addEventListener('click', (event) => {
+  const button = event.target.closest('button');
+  if (!button) return;
+  if (button.dataset.key) input.press(button.dataset.key);
+  else if (button.dataset.modifier) input.toggleModifier(button.dataset.modifier);
+  else ACTIONS[button.dataset.action]?.();
+});
+const ACTIONS = {
+  keyboard: () => input.showKeyboard(),
+  clipboard: () => {
+    $('clipboard').hidden = !$('clipboard').hidden;
+    $('clipboard-badge').hidden = true;
+  },
+  zoom: () => viewport.reset(),
+  fullscreen: () => (fullscreenElement() ? exitFullscreen?.call(document) : requestFullscreen?.call(root).catch(() => {})),
+  disconnect: () => {
+    $('toolbar').hidden = true;
+    stop('切断しました');
+  },
+};
+
+// ---------------------------------------------------------------- options
+
+$('audio').checked = localStorage.getItem('audio') === 'true';
+$('method').value = localStorage.getItem('method') ?? 'tiles';
+$('chroma').value = localStorage.getItem('chroma') ?? '444';
+$('monitor').append(new Option('メインのディスプレイ', ''));
+
+function onOptionChange({ target } = {}) {
+  if (target?.id === 'monitor' || target?.id === 'monitor-switch') {
+    localStorage.setItem('monitor', target.value);
+    for (const select of [$('monitor'), $('monitor-switch')]) select.value = target.value;
+  }
+  $('chroma-option').hidden = $('method').value !== 'tiles';
+  localStorage.setItem('audio', $('audio').checked);
+  localStorage.setItem('method', $('method').value);
+  localStorage.setItem('chroma', $('chroma').value);
+  if (active) sendHello();
+}
+for (const id of ['audio', 'method', 'chroma', 'monitor', 'monitor-switch']) $(id).onchange = onOptionChange;
+onOptionChange();
+$('start').onclick = () => {
+  video.muted = false;
+  begin();
+};

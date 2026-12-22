@@ -1,0 +1,25 @@
+{
+  "name": "remote-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "View and control this Windows PC's displays from any browser on the LAN",
+  "author": "KasaParasol",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "src/main/index.js",
+  "scripts": {
+    "postinstall": "install-electron",
+    "start": "electron .",
+    "test": "node --test test/*.test.js",
+    "build:native": "pwsh -NoProfile -File scripts/build-native.ps1",
+    "test:e2e": "node test/e2e/run.js",
+    "diagnose:encoder": "node scripts/diagnose-encoder.js"
+  },
+  "dependencies": {
+    "qrcode": "^1.5.4",
+    "ws": "^8.23.4"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2"
+  }
+}

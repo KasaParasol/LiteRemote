@@ -1,0 +1,157 @@
+// Copyright 2026 KasaParasol
+// SPDX-License-Identifier: Apache-2.0
+
+const TILE = 1;
+const END = 2;
+const POINTER_SHAPE = 3;
+const POINTER = 4;
+const MOVE = 5;
+const TILE_HEADER = 14;
+const SHAPE_HEADER = 10;
+const MAX_CURSOR = 128; // browsers ignore larger cursor images
+
+/** Draws what arrives over the data channels. Message format: native/tilecast. */
+export class TileView {
+  #canvas;
+  #context;
+  #pointer;
+  #viewport;
+  #surface;
+  #pointerSequence = 0;
+  #position = null; // { x, y, visible } of the remote pointer, top left of its shape
+  #shape = null;    // { width, height, hotX, hotY }
+  #cursorScale = 0;
+  #pending = [];
+  #drawing = Promise.resolve();
+  #active = false;
+  localPointer = false; // a mouse on this device moves the pointer: show it as the local cursor instead
+
+  /**
+   * @param {HTMLCanvasElement} canvas the picture
+   * @param {HTMLCanvasElement} pointer the remote mouse pointer, drawn over the picture
+   * @param {import('./viewport.js').Viewport} viewport
+   * @param {HTMLElement} surface takes the local cursor
+   */
+  constructor(canvas, pointer, viewport, surface) {
+    this.#canvas = canvas;
+    this.#context = canvas.getContext('2d', { alpha: false, desynchronized: true });
+    this.#pointer = pointer;
+    this.#viewport = viewport;
+    this.#surface = surface;
+    viewport.onChange(() => this.#placePointer());
+  }
+
+  /** Prepares for a new connection. An unchanged size keeps the last picture on screen. */
+  reset({ width, height }) {
+    if (this.#canvas.width !== width || this.#canvas.height !== height) Object.assign(this.#canvas, { width, height });
+    this.#active = true;
+    this.#pointer.hidden = true;
+    this.#pointerSequence = 0;
+    this.#position = null;
+    this.#pending = [];
+  }
+
+  stop() {
+    this.#active = false;
+    this.#pointer.hidden = true;
+    this.#surface.style.cursor = '';
+  }
+
+  attach(channel) {
+    channel.binaryType = 'arraybuffer';
+    channel.onmessage = ({ data }) => this.#receive(new DataView(data), channel);
+  }
+
+  setLocalPointer(local) {
+    if (local === this.localPointer) return;
+    this.localPointer = local;
+    this.#updateCursor();
+    this.#placePointer();
+  }
+
+  #receive(view, channel) {
+    switch (view.getUint8(0)) {
+      case TILE: {
+        const image = new Blob([new Uint8Array(view.buffer, TILE_HEADER)], { type: 'image/jpeg' });
+        this.#pending.push({ x: view.getUint16(6, true), y: view.getUint16(8, true), bitmap: createImageBitmap(image) });
+        break;
+      }
+      case MOVE: {
+        const [sx, sy, width, height, x, y] = [6, 8, 10, 12, 14, 16].map((offset) => view.getUint16(offset, true));
+        this.#pending.push({ move: { sx, sy, width, height, x, y } });
+        break;
+      }
+      case END: {
+        const steps = this.#pending;
+        this.#pending = [];
+        const acknowledgement = view.buffer.slice(2, 6);
+        this.#drawing = this.#drawing.then(() => this.#draw(steps)).then(() => {
+          // The host sends the next large change only after this.
+          if (channel.readyState === 'open') channel.send(acknowledgement);
+        });
+        break;
+      }
+      case POINTER_SHAPE: {
+        const width = view.getUint16(2, true);
+        const height = view.getUint16(4, true);
+        this.#shape = { width, height, hotX: view.getUint16(6, true), hotY: view.getUint16(8, true) };
+        Object.assign(this.#pointer, { width, height });
+        if (width && height) this.#pointer.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(view.buffer, SHAPE_HEADER), width, height), 0, 0);
+        this.#cursorScale = 0;
+        this.#updateCursor();
+        break;
+      }
+      case POINTER: {
+        const sequence = view.getUint32(2, true);
+        if (sequence <= this.#pointerSequence) break; // overtaken on the way
+        this.#pointerSequence = sequence;
+        this.#position = { visible: view.getUint8(1) !== 0, x: view.getInt16(6, true), y: view.getInt16(8, true) };
+        this.#placePointer();
+        break;
+      }
+    }
+  }
+
+  /** Draws a whole batch at once, so that no half-updated picture is visible. Moves come first, in order. */
+  async #draw(steps) {
+    const bitmaps = await Promise.allSettled(steps.map(({ bitmap }) => bitmap));
+    steps.forEach((step, index) => {
+      if (step.move) {
+        const { sx, sy, width, height, x, y } = step.move;
+        this.#context.drawImage(this.#canvas, sx, sy, width, height, x, y, width, height);
+        return;
+      }
+      const bitmap = bitmaps[index].value;
+      if (!bitmap) return;
+      this.#context.drawImage(bitmap, step.x, step.y);
+      bitmap.close();
+    });
+  }
+
+  #placePointer() {
+    if (this.localPointer && Math.abs(this.#cursorScale - this.#viewport.scale) > 0.05) this.#updateCursor();
+    const position = this.#position;
+    this.#pointer.hidden = !this.#active || !position?.visible || this.localPointer;
+    if (this.#pointer.hidden) return;
+    const { x, y } = this.#viewport.toPage(position.x, position.y);
+    this.#pointer.style.transform = `translate(${x}px, ${y}px) scale(${this.#viewport.scale})`;
+  }
+
+  /** The remote shape as the local cursor, at the picture's scale, so that a mouse here feels immediate. */
+  #updateCursor() {
+    const shape = this.#shape;
+    if (!this.#active || !this.localPointer || !shape?.width) {
+      this.#surface.style.cursor = this.#active && this.localPointer ? 'default' : '';
+      return;
+    }
+    const scale = Math.min(this.#viewport.scale, MAX_CURSOR / shape.width, MAX_CURSOR / shape.height);
+    this.#cursorScale = this.#viewport.scale;
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(shape.width * scale));
+    canvas.height = Math.max(1, Math.round(shape.height * scale));
+    canvas.getContext('2d').drawImage(this.#pointer, 0, 0, canvas.width, canvas.height);
+    const hotX = Math.min(canvas.width - 1, Math.round(shape.hotX * scale));
+    const hotY = Math.min(canvas.height - 1, Math.round(shape.hotY * scale));
+    this.#surface.style.cursor = `url(${canvas.toDataURL()}) ${hotX} ${hotY}, default`;
+  }
+}

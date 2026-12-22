@@ -1,0 +1,304 @@
+// Copyright 2026 KasaParasol
+// SPDX-License-Identifier: Apache-2.0
+
+import { EventEmitter } from 'node:events';
+import { createNonce, verify } from './auth.js';
+
+const CLIENT_ID = /^[0-9a-f]{32}$/;
+const MAX_PENDING_APPROVALS = 3; // the LAN must not be able to flood the host with dialogs
+const MAX_CLIPBOARD = 1_000_000;
+
+/**
+ * One session per client id: the WebSocket, the chosen monitor and the stream.
+ *
+ * Every message that needs a (re)start just updates `wanted`; a per-session loop
+ * then brings the actual state in line. Switching monitors, reconnecting and
+ * toggling audio are therefore all the same operation.
+ *
+ * Collaborators are injected so that this logic can be tested without Electron:
+ *   monitors: { list(), find(id) } + 'change' event
+ *   openStream({ client, monitor, audio, method, chroma, key, onSignal, onEnded, onInput }):
+ *     Promise<{ signal(message), clipboard(text), close() }>
+ *   approve(name, { known }): Promise<null | { control }>
+ *   input: { apply(monitor, message), release() }
+ *   clipboard: { read(), write(text) } + 'change' (text) event
+ */
+export class SessionManager extends EventEmitter {
+  #registry;
+  #monitors;
+  #openStream;
+  #approve;
+  #input;
+  #clipboard;
+  #sessions = new Map();
+  #approvals = new Map();
+
+  constructor({ registry, monitors, openStream, approve, input, clipboard }) {
+    super();
+    this.#registry = registry;
+    this.#monitors = monitors;
+    this.#openStream = openStream;
+    this.#approve = approve;
+    this.#input = input;
+    this.#clipboard = clipboard;
+    monitors.on('change', () => this.#monitorsChanged());
+    clipboard.on('change', (text) => {
+      for (const session of this.#sessions.values()) if (session.client.control) session.stream?.clipboard(text);
+    });
+  }
+
+  attach(socket, address) {
+    let session = null;
+    const nonce = createNonce();
+    send(socket, { type: 'challenge', nonce });
+    socket.on('message', async (data) => {
+      let message;
+      try {
+        message = JSON.parse(data);
+      } catch {
+        return socket.close(1007);
+      }
+      if (message?.type === 'hello') {
+        if (!CLIENT_ID.test(message.clientId)) return socket.close(1008);
+        if (session && session.id !== message.clientId) return socket.close(1008);
+        // Once admitted, this connection needs no further proof.
+        const client = session?.socket === socket ? session.client : await this.#admit(socket, message, nonce, address);
+        if (!client || socket.readyState !== socket.OPEN) return;
+        session = this.#claim(client, socket);
+        session.wanted = wanted(message);
+        send(socket, { type: 'control', allowed: client.control });
+        this.#restart(session);
+      } else if (['answer', 'ice', 'stats'].includes(message?.type) && session?.socket === socket) {
+        // Late replies to an earlier offer must not reach the current connection.
+        if (message.epoch === session.epoch) session.stream?.signal(message);
+      }
+    });
+    socket.on('close', () => {
+      if (session?.socket === socket) this.#detach(session);
+    });
+  }
+
+  list() {
+    return this.#registry.list().map((client) => {
+      const session = this.#sessions.get(client.id);
+      return {
+        id: client.id,
+        name: client.name,
+        control: client.control,
+        connected: Boolean(session?.socket),
+        monitor: session?.stream ? session.monitor : null,
+        method: session?.wanted?.method ?? null,
+        audio: session?.stream ? session.wanted.audio : false,
+      };
+    });
+  }
+
+  /** Allows or forbids keyboard, mouse and clipboard for a client, immediately. */
+  setControl(id, allowed) {
+    this.#registry.setControl(id, allowed);
+    const session = this.#sessions.get(id);
+    if (session) {
+      if (!allowed && session.controlled) this.#input.release();
+      session.controlled = false;
+      send(session.socket, { type: 'control', allowed: Boolean(allowed) });
+      if (allowed) session.stream?.clipboard(this.#clipboard.read());
+    }
+    this.emit('change');
+  }
+
+  /** Disconnects the client and forgets its approval. */
+  async forget(id) {
+    const session = this.#sessions.get(id);
+    this.#registry.remove(id);
+    if (session) {
+      send(session.socket, { type: 'forgotten' });
+      session.socket?.close();
+      this.#detach(session);
+      await session.running;
+    }
+    this.emit('change');
+  }
+
+  async #admit(socket, message, nonce, address) {
+    const known = this.#registry.get(message.clientId);
+    if (known && verify(known.key, nonce, message.proof)) return known;
+
+    send(socket, { type: 'status', state: 'approval' });
+    let approval = this.#approvals.get(message.clientId);
+    if (!approval) {
+      if (this.#approvals.size >= MAX_PENDING_APPROVALS) {
+        send(socket, { type: 'rejected' });
+        return null;
+      }
+      const name = deviceName(message.userAgent, address);
+      approval = this.#approve(name, { known: Boolean(known) })
+        .then((answer) => {
+          if (!answer) return null;
+          const client = this.#registry.add(message.clientId, { name, control: answer.control }, (id) => this.#sessions.has(id));
+          // A connection still using the old key must not stay.
+          const old = this.#sessions.get(message.clientId);
+          if (old) old.client = client;
+          return client;
+        })
+        .finally(() => this.#approvals.delete(message.clientId));
+      this.#approvals.set(message.clientId, approval);
+    }
+    try {
+      const client = await approval;
+      if (!client) send(socket, { type: 'rejected' });
+      return client;
+    } catch (error) {
+      send(socket, { type: 'error', message: error.message });
+      return null;
+    }
+  }
+
+  #claim(client, socket) {
+    let session = this.#sessions.get(client.id);
+    if (!session) {
+      session = { id: client.id, client, socket: null, wanted: null, monitor: null, stream: null, epoch: 0, dirty: false, running: null, controlled: false };
+      this.#sessions.set(client.id, session);
+    }
+    session.client = client;
+    const previous = session.socket;
+    session.socket = socket; // before closing the old one, whose close handler must not detach us
+    if (previous && previous !== socket) {
+      send(previous, { type: 'replaced' });
+      previous.close();
+    }
+    this.#registry.touch(client.id);
+    return session;
+  }
+
+  #detach(session) {
+    session.socket = null;
+    session.wanted = null;
+    this.#restart(session);
+  }
+
+  #monitorsChanged() {
+    for (const session of this.#sessions.values()) {
+      if (!session.socket) continue;
+      this.#sendMonitors(session);
+      const now = this.#monitors.find(session.monitor?.id);
+      // Another size or position needs a new capture; a vanished monitor falls back to the primary one.
+      if (session.monitor && !sameMonitor(now, session.monitor)) this.#restart(session);
+    }
+    this.emit('change');
+  }
+
+  #sendMonitors(session) {
+    const monitors = this.#monitors.list().map(({ id, name, width, height, primary }) => ({ id, name, width, height, primary }));
+    send(session.socket, { type: 'monitors', monitors, current: session.monitor?.id ?? null });
+  }
+
+  #onInput(session, data) {
+    if (!session.client.control || typeof data !== 'string' || data.length > MAX_CLIPBOARD * 2) return;
+    let message;
+    try {
+      message = JSON.parse(data);
+    } catch {
+      return;
+    }
+    if (message?.[0] === 'clipboard') {
+      // Long text arrives in parts: ['clipboard', part, more].
+      const [, part, more] = message;
+      if (typeof part !== 'string') return;
+      session.clipboard = (session.clipboard ?? '') + part;
+      if (session.clipboard.length > MAX_CLIPBOARD) session.clipboard = null;
+      else if (more !== true) {
+        this.#clipboard.write(session.clipboard);
+        session.clipboard = null;
+      }
+    } else if (session.monitor && this.#input.apply(session.monitor, message)) {
+      session.controlled = true;
+    }
+  }
+
+  #restart(session) {
+    session.dirty = true;
+    session.running ??= this.#run(session);
+    return session.running;
+  }
+
+  async #run(session) {
+    await null; // let the caller store the promise in session.running first
+    while (session.dirty) {
+      session.dirty = false;
+      session.stream?.close();
+      session.stream = null;
+      if (session.controlled) this.#input.release(); // nothing may stay pressed
+      session.controlled = false;
+      const { wanted, socket, client } = session;
+      if (!wanted || !socket) {
+        if (!session.socket && this.#sessions.get(session.id) === session) this.#sessions.delete(session.id);
+        continue;
+      }
+
+      try {
+        send(socket, { type: 'status', state: 'starting' });
+        const monitor = this.#monitors.find(wanted.monitor);
+        if (!monitor) throw new Error('no-monitor');
+        session.monitor = { ...monitor }; // as captured, to notice later changes
+        this.#sendMonitors(session);
+        const epoch = ++session.epoch;
+        const stream = await this.#openStream({
+          client,
+          monitor: session.monitor,
+          audio: wanted.audio,
+          method: wanted.method,
+          chroma: wanted.chroma,
+          key: client.key,
+          onSignal: (message) => {
+            if (session.epoch === epoch) send(session.socket, { ...message, epoch });
+          },
+          onEnded: () => {
+            // Delayed so that a permanently failing capture cannot spin.
+            setTimeout(() => {
+              if (session.epoch === epoch && session.stream) this.#restart(session);
+            }, 1000);
+          },
+          onInput: (data) => {
+            if (session.epoch === epoch) this.#onInput(session, data);
+          },
+        });
+        if (session.dirty) {
+          stream.close();
+          continue;
+        }
+        session.stream = stream;
+        if (client.control) stream.clipboard(this.#clipboard.read());
+        this.emit('change');
+      } catch (error) {
+        console.error(`[${client.name}]`, error);
+        if (!session.dirty) send(session.socket, { type: 'error', message: error.message });
+      }
+    }
+    // Same tick as the last check of `dirty`, so no restart request can get lost.
+    session.running = null;
+    this.emit('change');
+  }
+}
+
+/** What the client asks for: which monitor, as video or as changed rectangles, and with sound or not. */
+function wanted({ monitor, method, chroma, audio }) {
+  return {
+    monitor: typeof monitor === 'string' ? monitor : null,
+    method: method === 'video' ? 'video' : 'tiles',
+    chroma: [420, 422, 444].includes(chroma) ? chroma : 444,
+    audio: audio === true,
+  };
+}
+
+const sameMonitor = (a, b) => a && b && a.id === b.id && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+
+function send(socket, message) {
+  if (socket?.readyState === 1) socket.send(JSON.stringify(message));
+}
+
+export function deviceName(userAgent, address) {
+  const text = String(userAgent ?? '');
+  const kinds = [[/iPhone/, 'iPhone'], [/iPad/, 'iPad'], [/Android/, 'Android'], [/Windows/, 'Windows'], [/CrOS/, 'ChromeOS'], [/Mac OS/, 'Mac / iPad'], [/Linux/, 'Linux']];
+  const kind = kinds.find(([pattern]) => pattern.test(text))?.[1] ?? 'Browser';
+  return `${kind} (${String(address).replace(/^::ffff:/, '')})`;
+}
