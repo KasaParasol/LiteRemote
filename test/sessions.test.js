@@ -35,7 +35,7 @@ class FakeSocket extends EventEmitter {
   }
 }
 
-function setup(t, { approve = async () => ({ control: true }), openFails = () => false } = {}) {
+function setup(t, { approve = async () => ({ control: true }), openFails = () => false, windowList = null } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'rd-'));
   t.after(() => fs.rmSync(directory, { recursive: true }));
   const monitorList = MONITORS.map((monitor) => ({ ...monitor }));
@@ -44,17 +44,33 @@ function setup(t, { approve = async () => ({ control: true }), openFails = () =>
   const input = {
     apply: (view, message) => (injected.push([view.id, ...message]), true),
     release: () => injected.push(['release']),
+    activate: (id) => injected.push(['activate', id]),
+    place: (...place) => injected.push(['place', ...place]),
   };
+  const windows = windowList && Object.assign(new EventEmitter(), {
+    foreground: null, ready: true, watching: 0,
+    list: () => windowList.map((window) => ({ ...window })),
+    watch() {
+      this.watching++;
+      return () => this.watching--;
+    },
+  });
   const clipboard = Object.assign(new EventEmitter(), { text: 'host text', read() { return this.text; }, write(text) { this.text = text; } });
   const streams = [];
   const approvals = [];
   const registry = new ClientRegistry(path.join(directory, 'clients.json'));
   const manager = new SessionManager({
-    registry, monitors, input, clipboard,
+    registry, monitors, input, clipboard, windows,
     approve: (name, info) => (approvals.push(info), approve(name, info)),
     openStream: async (options) => {
       if (openFails()) throw new Error('boom');
-      const stream = { ...options, open: true, received: [], clipboards: [], signal: (m) => stream.received.push(m), clipboard: (text) => stream.clipboards.push(text), close: () => (stream.open = false) };
+      const stream = {
+        ...options, open: true, received: [], clipboards: [], windows: [],
+        signal: (m) => stream.received.push(m), clipboard: (text) => stream.clipboards.push(text), close: () => (stream.open = false),
+        addWindow: (window) => stream.windows.push(['add', window.id]),
+        removeWindow: (id) => stream.windows.push(['remove', id]),
+        updateWindow: (window) => stream.windows.push(['resize', window.id, window.width, window.height]),
+      };
       streams.push(stream);
       return stream;
     },
@@ -64,7 +80,7 @@ function setup(t, { approve = async () => ({ control: true }), openFails = () =>
     manager.attach(socket, '::ffff:10.0.0.2');
     return socket;
   };
-  return { monitors, monitorList, input, injected, clipboard, streams, approvals, registry, manager, connect };
+  return { monitors, monitorList, windows, input, injected, clipboard, streams, approvals, registry, manager, connect };
 }
 const types = (socket) => socket.sent.map(({ type, state }) => state ?? type);
 const open = (streams) => streams.filter((stream) => stream.open);
@@ -254,4 +270,103 @@ test('forgetting a client disconnects it and revokes the approval', async (t) =>
   assert.equal(socket.readyState, 3);
   assert.equal(streams[0].open, false);
   assert.ok(types(socket).includes('forgotten'));
+});
+
+// ------------------------------------------------------------ seamless mode
+
+const editor = { id: '11', pid: 1, kind: 'app', owner: null, title: 'Editor', x: 100, y: 100, width: 800, height: 600, minimized: false };
+const browser = { id: '22', pid: 2, kind: 'app', owner: null, title: 'Browser', x: 0, y: 0, width: 1920, height: 1040, minimized: false };
+const lastWindows = (socket) => socket.sent.filter(({ type }) => type === 'windows').at(-1);
+
+async function seamless(t, options = {}) {
+  const windowList = [editor, browser].map((window) => ({ ...window }));
+  const context = setup(t, { ...options, windowList });
+  const socket = context.connect();
+  socket.hello({ monitor: 'windows' });
+  await sleep(10);
+  return { ...context, windowList, socket, stream: open(context.streams)[0] };
+}
+
+test('the seamless mode lists the windows and captures only the chosen ones', async (t) => {
+  const { socket, stream, windows } = await seamless(t);
+  assert.equal(stream.view.seamless, true);
+  assert.equal(windows.watching, 1);
+  assert.deepEqual(socket.sent.find(({ type }) => type === 'monitors').monitors.map(({ id }) => id), ['all', 'm1', 'm2', 'windows']);
+  assert.deepEqual(lastWindows(socket).windows.map(({ id, captured: c }) => [id, c]), [['11', false], ['22', false]]);
+  assert.deepEqual(lastWindows(socket).desktop, { x: 0, y: 0, width: 3000, height: 1920 });
+
+  socket.receive({ type: 'share', id: '11', on: true });
+  socket.receive({ type: 'share', id: '../x', on: true });
+  socket.receive({ type: 'share', id: '99', on: true }); // no such window
+  assert.deepEqual(stream.windows, [['add', '11']]);
+  assert.equal(lastWindows(socket).windows[0].captured, true);
+  socket.receive({ type: 'share', id: '11', on: false });
+  assert.deepEqual(stream.windows, [['add', '11'], ['remove', '11']]);
+});
+
+test('new windows open by themselves only when the client asks for it', async (t) => {
+  const { socket, stream, windows, windowList } = await seamless(t);
+  windowList.unshift({ ...editor, id: '33', title: 'New' });
+  windows.emit('change');
+  assert.deepEqual(stream.windows, [], 'existing and new windows stay closed by default');
+  socket.receive({ type: 'auto', on: true });
+  windowList.unshift({ ...editor, id: '44', title: 'Newer' });
+  windowList.unshift({ ...editor, id: '55', owner: '22', title: 'A dialog of a window that is not shown' });
+  windows.emit('change');
+  assert.deepEqual(stream.windows, [['add', '44']]);
+});
+
+test('a window that moves is followed; one that is resized is captured at its new size; one that closes is dropped', async (t) => {
+  const { socket, stream, windows, windowList } = await seamless(t);
+  socket.receive({ type: 'share', id: '11', on: true });
+  windowList[0].x = 300;
+  windows.emit('change');
+  assert.equal(lastWindows(socket).windows[0].x, 300);
+  windowList[0].width = 1024;
+  windows.emit('change');
+  windowList.shift();
+  windows.emit('change');
+  assert.deepEqual(stream.windows, [['add', '11'], ['resize', '11', 1024, 600], ['remove', '11']]);
+});
+
+test('seamless input is placed relative to the window and brings it to the front first', async (t) => {
+  const { socket, stream, injected, windows } = await seamless(t);
+  socket.receive({ type: 'share', id: '11', on: true });
+  windows.foreground = '22';
+  stream.onInput(JSON.stringify(['focus', '11']));
+  stream.onInput(JSON.stringify(['move', 0.5, 0.5, '11']));
+  stream.onInput(JSON.stringify(['move', 0.5, 0.5, '22'])); // not shown: dropped
+  stream.onInput(JSON.stringify(['button', 0, true]));
+  stream.onInput(JSON.stringify(['place', '11', 10, 20, 640, 480]));
+  stream.onInput(JSON.stringify(['place', '11', 10, 20, 0, 480]));
+  stream.onInput(JSON.stringify(['focus', '22']));
+  assert.deepEqual(injected, [
+    ['activate', '11'],
+    ['windows', 'move', (100 + 400) / 3000, (100 + 300) / 1920],
+    ['windows', 'button', 0, true],
+    ['place', '11', 10, 20, 640, 480],
+  ]);
+  windows.foreground = '11';
+  stream.onInput(JSON.stringify(['focus', '11']));
+  assert.equal(injected.length, 4, 'a window already in front is left alone');
+});
+
+test('a view-only client may choose windows but not bring them to the front', async (t) => {
+  const { socket, stream, injected } = await seamless(t, { approve: async () => ({ control: false }) });
+  socket.receive({ type: 'share', id: '11', on: true });
+  stream.onInput(JSON.stringify(['focus', '11']));
+  assert.deepEqual(stream.windows, [['add', '11']]);
+  assert.deepEqual(injected, []);
+});
+
+test('a lost picture is captured anew, and leaving the mode stops watching', async (t) => {
+  const { socket, stream, windows } = await seamless(t);
+  socket.receive({ type: 'share', id: '11', on: true });
+  socket.receive({ type: 'refresh', id: '11' });
+  socket.receive({ type: 'refresh', id: '22' }); // not captured
+  assert.deepEqual(stream.windows, [['add', '11'], ['remove', '11'], ['add', '11']]);
+  socket.hello({ monitor: 'm1' });
+  await sleep(10);
+  assert.equal(windows.watching, 0);
+  assert.equal(stream.open, false);
 });

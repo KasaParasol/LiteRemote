@@ -12,6 +12,8 @@
 //   mask                            taps an unassigned key, so that letting go of Alt or Win
 //                                   after a shortcut opens neither the menu bar nor Start
 //   release                         lets go of every key and button still held
+//   activate <hwnd>                 brings the window to the front and gives it the focus (seamless mode)
+//   place <hwnd> <x> <y> <w> <h>    moves and sizes the window's visible frame (physical pixels)
 //
 // stdout: "ready" once started. Problems are reported on stderr.
 //
@@ -22,6 +24,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <dwmapi.h>
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -147,6 +150,36 @@ public:
         Send(m_inputs);
     }
 
+    /// Windows only lets the process that received the last input change the
+    /// foreground window, so this process first gives itself an input event.
+    void Activate(HWND window)
+    {
+        if (!IsWindow(window)) return;
+        if (IsIconic(window)) ShowWindow(window, SW_RESTORE);
+        const HWND foreground = GetForegroundWindow();
+        if (foreground == window) return;
+        Mask();
+        const DWORD self = GetCurrentThreadId();
+        const DWORD other = foreground ? GetWindowThreadProcessId(foreground, nullptr) : 0;
+        const bool attached = other && other != self && AttachThreadInput(self, other, TRUE);
+        SetForegroundWindow(window);
+        BringWindowToTop(window);
+        if (attached) AttachThreadInput(self, other, FALSE);
+    }
+
+    /// The visible frame to this place and size; the invisible borders around it are added.
+    void Place(HWND window, int x, int y, int width, int height)
+    {
+        if (!IsWindow(window) || IsIconic(window) || IsZoomed(window) || width < 1 || height < 1) return;
+        RECT outer, frame;
+        if (!GetWindowRect(window, &outer)) return;
+        if (FAILED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame)))) frame = outer;
+        SetWindowPos(window, nullptr, x + (outer.left - frame.left), y + (outer.top - frame.top),
+                     width + (outer.right - outer.left) - (frame.right - frame.left),
+                     height + (outer.bottom - outer.top) - (frame.bottom - frame.top),
+                     SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
+    }
+
     void Release()
     {
         for (int id : std::set<int>(m_keys)) KeyStroke(id & 0xFF, (id & 0x100) != 0, false);
@@ -211,6 +244,18 @@ int main()
             }
             else if (command == "mask") injector.Mask();
             else if (command == "release") injector.Release();
+            else if (command == "activate")
+            {
+                unsigned long long window;
+                if (input >> window) injector.Activate(reinterpret_cast<HWND>(static_cast<uintptr_t>(window)));
+            }
+            else if (command == "place")
+            {
+                unsigned long long window;
+                int x, y, width, height;
+                if (input >> window >> x >> y >> width >> height)
+                    injector.Place(reinterpret_cast<HWND>(static_cast<uintptr_t>(window)), x, y, width, height);
+            }
         }
         catch (const std::exception& error)
         {

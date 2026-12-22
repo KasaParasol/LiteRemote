@@ -3,6 +3,7 @@
 
 import { InputController } from './input.js';
 import { Keymap, KeymapDialog } from './keymap.js';
+import { Seamless } from './seamless.js';
 import { hmacSha256 } from './sha256.js';
 import { TileView } from './tiles.js';
 import { Viewport } from './viewport.js';
@@ -14,6 +15,7 @@ const video = $('screen');
 const viewport = new Viewport([$('stage')]);
 const tiles = new TileView($('tiles'), $('pointer'), viewport, $('surface'));
 const CLIPBOARD_CHUNK = 32_000;
+const SEAMLESS = 'windows'; // the choice for single windows instead of a display; see src/main/layout.js
 
 const ERRORS = {
   'no-monitor': 'ホスト PC にディスプレイが見つかりません',
@@ -56,11 +58,23 @@ const input = new InputController({
   send: (message) => {
     if (inputChannel?.readyState === 'open') inputChannel.send(JSON.stringify(message));
   },
+  active: () => body.classList.contains('streaming') && !body.classList.contains('seamless'),
   onPointerKind: (mouse) => tiles.setLocalPointer(mouse),
   onSticky: (codes) => {
     for (const button of document.querySelectorAll('[data-modifier]')) button.classList.toggle('active', codes.has(button.dataset.modifier));
   },
   onPaste: (text) => sendClipboard(text),
+});
+
+// Seamless mode: each host window in a browser window of its own; this page lists them.
+const seamless = new Seamless({
+  keymap,
+  send: (message) => send(message),
+  sendInput: (message) => {
+    if (control && inputChannel?.readyState === 'open') inputChannel.send(JSON.stringify(message));
+  },
+  onPaste: (text) => sendClipboard(text),
+  onChange: () => renderWindows(),
 });
 
 const requestFullscreen = root.requestFullscreen ?? root.webkitRequestFullscreen;
@@ -159,6 +173,7 @@ function sendHello({ force = false } = {}) {
 
 function stop(text) {
   active = false;
+  seamless.stop();
   closePeer();
   socket?.close();
   showPanel(text);
@@ -176,10 +191,14 @@ async function onMessage(message) {
     case 'monitors':
       showMonitors(message.monitors, message.current);
       break;
+    case 'windows':
+      if (options().monitor === SEAMLESS && Array.isArray(message.windows)) seamless.update(message);
+      break;
     case 'control':
       control = message.allowed === true;
       body.classList.toggle('control', control);
-      input.setEnabled(control && body.classList.contains('streaming'));
+      input.setEnabled(control && body.classList.contains('streaming') && !body.classList.contains('seamless'));
+      seamless.setControl(control);
       if (!control) $('clipboard').hidden = true;
       break;
     case 'offer':
@@ -278,16 +297,22 @@ async function answer(offer) {
   peer = current;
   epoch = offer.epoch;
 
-  body.classList.toggle('tiles', Boolean(offer.tiles));
-  const view = offer.tiles ?? offer.video;
+  const isSeamless = Boolean(offer.seamless);
+  const drawn = Boolean(offer.tiles) || offer.seamless?.method === 'tiles'; // changed rectangles rather than video
+  body.classList.toggle('seamless', isSeamless);
+  body.classList.toggle('tiles', drawn);
+  if (isSeamless) seamless.reset(offer.seamless.method);
+  else if (seamless.active) seamless.stop();
+  const view = offer.tiles ?? offer.video ?? { width: 1, height: 1 };
   viewport.setContent(view.width, view.height);
   layoutVideos(offer.video?.parts ?? [{ left: 0, top: 0, width: 1, height: 1 }]);
   if (offer.tiles) tiles.reset(offer.tiles);
   current.ondatachannel = ({ channel }) => {
     if (channel.label === 'input') attachInput(channel);
+    else if (isSeamless) seamless.attachChannel(channel);
     else if (offer.tiles) tiles.attach(channel, Number(channel.label.split('-')[1]) || 0);
   };
-  video.srcObject = offer.tiles ? keepAwakeStream() : new MediaStream();
+  video.srcObject = drawn ? keepAwakeStream() : new MediaStream();
   for (const extra of videos.slice(1)) extra.srcObject = new MediaStream();
 
   current.onicecandidate = ({ candidate }) => {
@@ -295,6 +320,7 @@ async function answer(offer) {
   };
   current.ontrack = ({ track, receiver, transceiver }) => {
     receiver.jitterBufferTarget = 0; // a remote desktop needs low latency more than smoothness
+    if (isSeamless && track.kind === 'video') return seamless.attachReceiver(transceiver.mid, track);
     // Sound goes with the first video element; each picture to the element of its monitor.
     const index = track.kind === 'video' ? offer.video?.parts.findIndex(({ mid }) => mid === transceiver.mid) ?? 0 : 0;
     const element = videos[Math.max(0, index)];
@@ -302,12 +328,12 @@ async function answer(offer) {
     element.play().catch(() => {});
     play();
   };
-  if (offer.tiles) play();
+  if (drawn) play();
   current.onconnectionstatechange = () => {
     if (current.connectionState === 'connected') {
       setStatus('');
       body.classList.add('streaming');
-      input.setEnabled(control);
+      input.setEnabled(control && !isSeamless);
       $('surface').focus({ preventScroll: true });
     } else if (current.connectionState === 'failed') {
       sendHello({ force: true });
@@ -329,6 +355,7 @@ function attachInput(channel) {
   channel.onmessage = ({ data }) => {
     const message = JSON.parse(data);
     if (message.type === 'key' && /^[0-9a-f]{64}$/.test(message.key)) localStorage.setItem('key', message.key);
+    else if (message.type === 'tracks' && Array.isArray(message.tracks)) seamless.setTracks(message.tracks);
     else if (message.type === 'clipboard' && typeof message.text === 'string') {
       incomingClipboard += message.text;
       if (message.more) return;
@@ -352,20 +379,24 @@ function onHostClipboard(text) {
 }
 
 function copyHere(text, { quiet = false } = {}) {
-  if (navigator.clipboard && isSecureContext) {
-    navigator.clipboard.writeText(text).catch(() => !quiet && setStatus('コピーできませんでした'));
+  // In the seamless mode the key press that copied happened in one of the windows of the host's windows.
+  const target = seamless.focusedWindow() ?? window;
+  if (target.navigator.clipboard && target.isSecureContext) {
+    target.navigator.clipboard.writeText(text).catch(() => !quiet && setStatus('コピーできませんでした'));
     return true;
   }
-  if (quiet && navigator.userActivation && !navigator.userActivation.isActive) return false;
-  const buffer = $('copy-buffer');
-  const focused = document.activeElement;
+  if (quiet && target.navigator.userActivation && !target.navigator.userActivation.isActive) return false;
+  const page = target.document;
+  const buffer = target === window ? $('copy-buffer') : page.body.appendChild(page.createElement('textarea'));
+  const focused = page.activeElement;
   buffer.value = text;
   buffer.select();
   let copied = false;
   try {
-    copied = document.execCommand('copy');
+    copied = page.execCommand('copy');
   } catch {}
   buffer.value = '';
+  if (target !== window) buffer.remove();
   focused?.focus?.({ preventScroll: true });
   return copied;
 }
@@ -388,6 +419,38 @@ $('clipboard-close').onclick = () => {
   $('clipboard').hidden = true;
   $('surface').focus({ preventScroll: true });
 };
+
+// -------------------------------------------------------- seamless mode
+
+/** The host's windows, to open here one by one. Redrawn only when something visible changed, so that taps are not lost. */
+let windowsShown = '';
+function renderWindows() {
+  const entries = seamless.entries();
+  const state = JSON.stringify([seamless.blocked, entries.map(({ id, title, minimized, open, blocked, chosen }) => [id, title, minimized, open, blocked, chosen])]);
+  if (state === windowsShown) return;
+  windowsShown = state;
+  const button = (text, action) => Object.assign(document.createElement('button'), { type: 'button', textContent: text, onclick: action });
+  $('windows-list').replaceChildren(...entries.map((entry) => {
+    const item = document.createElement('li');
+    const title = Object.assign(document.createElement('span'), { className: 'title', textContent: entry.title || '（無題のウィンドウ）', title: entry.title });
+    const note = Object.assign(document.createElement('span'), {
+      className: 'state',
+      textContent: entry.blocked ? 'ブロックされました' : entry.minimized ? '最小化中' : entry.open ? '表示中' : '',
+    });
+    item.append(title, note, button(entry.open ? '前面へ' : '開く', () => seamless.open(entry.id)));
+    if (entry.open || entry.chosen) item.append(button('閉じる', () => seamless.close(entry.id)));
+    return item;
+  }));
+  $('windows-empty').hidden = entries.length > 0;
+  $('windows-blocked').hidden = !seamless.blocked;
+}
+
+$('windows-auto').checked = localStorage.getItem('windows-auto') !== 'false';
+$('windows-auto').onchange = () => {
+  localStorage.setItem('windows-auto', $('windows-auto').checked);
+  seamless.setAuto($('windows-auto').checked);
+};
+seamless.setAuto($('windows-auto').checked);
 
 // ---------------------------------------------------------------- toolbar
 

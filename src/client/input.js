@@ -13,6 +13,10 @@
 // A mouse moves the host's pointer directly. A touch screen works like one too:
 // tap to click, drag to drag, hold for a right click, two fingers to scroll, and
 // pinch to zoom the picture here.
+//
+// In the seamless mode each browser window that shows a host window has its own
+// controller; its moves carry the window's id: ['move', x, y, id], with x and y
+// relative to that window and possibly outside it (menus that reach beyond it).
 
 const LONG_PRESS_MS = 500;
 const TAP_SLOP = 10;          // CSS pixels a finger may wander and still tap
@@ -31,6 +35,8 @@ export class InputController {
   #ime;
   #send;
   #hooks;
+  #window;
+  #clamp;
   enabled = false;
 
   #buttons = 0;           // mouse buttons the host believes are down, as PointerEvent.buttons
@@ -50,10 +56,15 @@ export class InputController {
   /**
    * @param {{ surface: HTMLElement, viewport: import('./viewport.js').Viewport, ime: HTMLTextAreaElement,
    *           send(message: any[]): void, onPointerKind(mouse: boolean): void, onSticky(codes: Set<string>): void,
-   *           onPaste(text: string): void, keymap?: import('./keymap.js').Keymap }} options
+   *           onPaste(text: string): void, keymap?: import('./keymap.js').Keymap,
+   *           win?: Window, clamp?: boolean, active?(): boolean }} options
+   *   win: the window to listen to; clamp: keep positions within the picture;
+   *   active: whether keys go to the host now
    */
-  constructor({ surface, viewport, ime, send, keymap, ...hooks }) {
+  constructor({ surface, viewport, ime, send, keymap, win = window, clamp = true, ...hooks }) {
     this.#keymap = keymap ?? { match: () => null };
+    this.#window = win;
+    this.#clamp = clamp;
     this.#surface = surface;
     this.#viewport = viewport;
     this.#ime = ime;
@@ -68,11 +79,11 @@ export class InputController {
     surface.addEventListener('contextmenu', (event) => event.preventDefault());
     // The back and forward buttons would otherwise navigate this page.
     surface.addEventListener('mouseup', (event) => event.button > 2 && event.preventDefault());
-    addEventListener('keydown', (event) => this.#onKey(event, true));
-    addEventListener('keyup', (event) => this.#onKey(event, false));
-    addEventListener('paste', (event) => this.#onPaste(event));
-    addEventListener('blur', () => this.releaseAll());
-    document.addEventListener('visibilitychange', () => document.hidden && this.releaseAll());
+    win.addEventListener('keydown', (event) => this.#onKey(event, true));
+    win.addEventListener('keyup', (event) => this.#onKey(event, false));
+    win.addEventListener('paste', (event) => this.#onPaste(event));
+    win.addEventListener('blur', () => this.releaseAll());
+    win.document.addEventListener('visibilitychange', () => win.document.hidden && this.releaseAll());
     ime.value = SENTINEL;
     ime.addEventListener('input', (event) => !event.isComposing && this.#readIme());
     ime.addEventListener('compositionend', () => this.#readIme());
@@ -85,7 +96,7 @@ export class InputController {
 
   /** Lets go of everything on the host, e.g. when this page loses the focus. */
   releaseAll() {
-    clearTimeout(this.#gesture?.timer);
+    this.#window.clearTimeout(this.#gesture?.timer);
     this.#gesture = null;
     this.#touches.clear();
     if (!this.enabled) return;
@@ -134,15 +145,15 @@ export class InputController {
   }
 
   #onKey(event, down) {
-    if (!this.enabled || !document.body.classList.contains('streaming')) return;
+    if (!this.enabled || !(this.#hooks.active?.() ?? true)) return;
     if (event.target !== this.#ime && event.target.closest?.('input, textarea, select, #toolbar, #clipboard, #keymap')) return;
     // Characters being composed or typed on a soft keyboard arrive as text instead.
     if (!event.code || event.isComposing || event.key === 'Process' || event.keyCode === 229) return;
     if (this.#mapped(event, down)) return;
     if (down && event.code === 'KeyV' && (event.ctrlKey || event.metaKey) && !event.altKey && !event.repeat) {
       // Let the browser produce a paste event first, so that the host gets this device's clipboard before Ctrl+V.
-      clearTimeout(this.#pasteTimer);
-      this.#pasteTimer = setTimeout(() => this.#keyDown('KeyV'), 150);
+      this.#window.clearTimeout(this.#pasteTimer);
+      this.#pasteTimer = this.#window.setTimeout(() => this.#keyDown('KeyV'), 150);
       return;
     }
     event.preventDefault();
@@ -222,7 +233,7 @@ export class InputController {
   }
 
   #flushPaste() {
-    clearTimeout(this.#pasteTimer);
+    this.#window.clearTimeout(this.#pasteTimer);
     this.#keyDown('KeyV');
   }
 
@@ -279,14 +290,14 @@ export class InputController {
   #queueMove(x, y) {
     const { width, height } = this.#viewport;
     if (!width) return;
-    const point = this.#viewport.toContent(x, y);
-    this.#pendingMove = [Math.min(1, point.x / width), Math.min(1, point.y / height)];
+    const point = this.#viewport.toContent(x, y, this.#clamp);
+    this.#pendingMove = this.#clamp ? [Math.min(1, point.x / width), Math.min(1, point.y / height)] : [point.x / width, point.y / height];
     // At most one move per frame; buttons flush it at once.
-    this.#moveFrame ||= requestAnimationFrame(() => this.#flushMove());
+    this.#moveFrame ||= this.#window.requestAnimationFrame(() => this.#flushMove());
   }
 
   #flushMove() {
-    cancelAnimationFrame(this.#moveFrame);
+    this.#window.cancelAnimationFrame(this.#moveFrame);
     this.#moveFrame = 0;
     if (!this.#pendingMove) return;
     this.#send(['move', ...this.#pendingMove]);
@@ -297,7 +308,7 @@ export class InputController {
     if (!this.enabled) return;
     event.preventDefault();
     // Chromium reports a notch as 100 device pixels, converted to CSS pixels; Windows wants 120.
-    const factor = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? 800 : 1.2 * devicePixelRatio;
+    const factor = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? 800 : 1.2 * this.#window.devicePixelRatio;
     this.#queueMove(event.clientX, event.clientY);
     this.#flushMove();
     this.#scroll(-event.deltaY * factor, event.deltaX * factor);
@@ -322,9 +333,9 @@ export class InputController {
       this.#surface.setPointerCapture?.(event.pointerId);
       this.#touches.set(event.pointerId, point);
       if (this.#touches.size === 1) {
-        this.#gesture = { kind: 'pending', start: point, timer: setTimeout(() => this.#longPress(), LONG_PRESS_MS) };
+        this.#gesture = { kind: 'pending', start: point, timer: this.#window.setTimeout(() => this.#longPress(), LONG_PRESS_MS) };
       } else if (this.#touches.size === 2) {
-        clearTimeout(this.#gesture?.timer);
+        this.#window.clearTimeout(this.#gesture?.timer);
         if (this.#gesture?.kind === 'drag') this.#tapButton(0, false);
         const { middle, distance } = this.#twoFingers();
         this.#gesture = { kind: 'two', start: middle, distance, middle, lastDistance: distance };
@@ -341,12 +352,12 @@ export class InputController {
     this.#touches.delete(event.pointerId);
     const gesture = this.#gesture;
     if (gesture?.kind === 'pending' && event.type === 'pointerup') {
-      clearTimeout(gesture.timer);
+      this.#window.clearTimeout(gesture.timer);
       this.#tap(gesture.start);
     } else if (gesture?.kind === 'drag') {
       this.#moveTo(point);
       this.#tapButton(0, false);
-    } else clearTimeout(gesture?.timer);
+    } else this.#window.clearTimeout(gesture?.timer);
     // The remaining finger of a two-finger gesture does nothing until it is lifted.
     if (this.#gesture) this.#gesture.kind = 'done';
     if (this.#touches.size === 0) this.#gesture = null;
@@ -356,7 +367,7 @@ export class InputController {
     const gesture = this.#gesture;
     if (!gesture) return;
     if (gesture.kind === 'pending' && Math.hypot(point.x - gesture.start.x, point.y - gesture.start.y) > TAP_SLOP) {
-      clearTimeout(gesture.timer);
+      this.#window.clearTimeout(gesture.timer);
       gesture.kind = 'drag';
       this.#moveTo(gesture.start);
       this.#tapButton(0, true);
@@ -393,7 +404,7 @@ export class InputController {
     const gesture = this.#gesture;
     if (gesture?.kind !== 'pending') return;
     gesture.kind = 'done';
-    navigator.vibrate?.(20);
+    this.#window.navigator.vibrate?.(20);
     this.#moveTo(gesture.start);
     this.#tapButton(2, true);
     this.#tapButton(2, false);

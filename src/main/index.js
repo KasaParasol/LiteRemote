@@ -17,6 +17,7 @@ import { HttpServer } from './server.js';
 import { SessionManager } from './sessions.js';
 import { Settings } from './settings.js';
 import { createStreamOpener } from './stream-window.js';
+import { MockWindows, Windows } from './windows.js';
 
 const TITLE = 'LiteRemote';
 const { values: options } = parseArgs({
@@ -61,6 +62,7 @@ async function main() {
   Menu.setApplicationMenu(null);
   const mock = options['mock-display'];
   const monitors = mock ? new MockMonitors(root) : new Monitors();
+  const windows = mock ? new MockWindows(monitors) : seamlessWindows();
   const input = mock ? new LoggedInput() : new InputInjector(path.join(root, 'build', 'inputctl.exe'));
   const clipboardSync = new ClipboardSync(mock ? memoryClipboard() : clipboard);
   const registry = new ClientRegistry(path.join(app.getPath('userData'), 'clients.json'));
@@ -72,9 +74,10 @@ async function main() {
     root,
     settings,
     monitors,
+    windows,
     onStats: (client, stats) => toWindow('stats', { id: client.id, stats }),
   });
-  const sessions = new SessionManager({ registry, monitors, openStream, approve, input, clipboard: clipboardSync });
+  const sessions = new SessionManager({ registry, monitors, windows, openStream, approve, input, clipboard: clipboardSync });
 
   const tls = loadCertificate();
   const server = new HttpServer(path.join(root, 'src', 'client'), { tls });
@@ -115,6 +118,14 @@ async function main() {
     clipboardSync.stop();
   });
   console.log(`listening on ${server.protocol} port ${port}`);
+}
+
+/** The host's windows for the seamless mode, if winwatch.exe has been built. */
+function seamlessWindows() {
+  const exe = path.join(root, 'build', 'winwatch.exe');
+  if (fs.existsSync(exe)) return new Windows(exe);
+  console.warn(`${exe} is missing; run npm run build:native to offer the seamless mode`);
+  return null;
 }
 
 /** The certificate from scripts/generate-cert.ps1, if there is one and --http is not given. */

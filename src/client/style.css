@@ -57,3 +57,26 @@ body.control #view-only, body:not(.control) .control-only { display: none !impor
 #keymap button.active { background: #f5a623; }
 #keymap .rules button, #keymap [data-close] { background: #444; }
 #keymap .buttons { display: flex; justify-content: flex-end; }
+
+/* Seamless mode: this page lists the host's windows; each is shown in a browser window of its own (window.html). */
+body.seamless :is(#stage, #surface, #pointer) { display: none !important; }
+#windows { display: none; }
+/* The list covers the page; the menu and its panels stay above it. */
+body.seamless :is(#handle, #toolbar, #clipboard) { z-index: 5; }
+body.streaming.seamless #windows { position: fixed; inset: 0; overflow: auto; display: grid; align-content: start; justify-items: center; gap: 12px;
+  padding: max(64px, calc(env(safe-area-inset-top) + 56px)) 16px 24px; }
+#windows > * { width: min(640px, 100%); margin: 0; }
+#windows h2 { font-size: 18px; }
+#windows .note { font-size: 13px; opacity: .8; }
+#windows .warning { padding: 8px 12px; border-radius: 8px; background: #5a3d00; font-size: 14px; }
+#windows-auto { width: 20px; height: 20px; vertical-align: -4px; }
+#windows-list { padding: 0; list-style: none; display: grid; gap: 6px; }
+#windows-list li { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 8px; background: #1b1b1b; }
+#windows-list .title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#windows-list .state { font-size: 13px; opacity: .7; white-space: nowrap; }
+#windows-list button { font: inherit; font-size: 14px; padding: 4px 12px; border-radius: 8px; border: 0; background: #3c8ceb; color: #fff; }
+body.popup #stage > .picture { width: 100%; height: 100%; }
+body.popup #stage > .picture.overlay { z-index: 1; }
+.picture > :is(canvas, video) { position: absolute; inset: 0; display: block; width: 100%; height: 100%; object-fit: fill; }
+#notice { position: fixed; left: 12px; right: 12px; bottom: 12px; z-index: 2; padding: 10px 14px; font: inherit; font-size: 14px;
+  border: 0; border-radius: 8px; background: #111e; color: #fff; box-shadow: 0 4px 16px #0008; }

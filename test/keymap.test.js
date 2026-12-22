@@ -10,6 +10,7 @@ const storage = new Map();
 globalThis.localStorage = { getItem: (k) => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, String(v)) };
 globalThis.addEventListener = (type, listener) => (listeners[type] ??= []).push(listener);
 globalThis.document = { addEventListener() {}, body: { classList: { contains: () => true } } };
+globalThis.window = globalThis; // the controller listens to a window, this one by default
 
 const { Keymap, PRESETS, describe, isRemap } = await import('../src/client/keymap.js');
 const { InputController } = await import('../src/client/input.js');

@@ -6,6 +6,7 @@ const END = 2;
 const POINTER_SHAPE = 3;
 const POINTER = 4;
 const MOVE = 5;
+const SIZE = 6;
 const TILE_HEADER = 14;
 const SHAPE_HEADER = 10;
 const MAX_CURSOR = 128; // browsers ignore larger cursor images
@@ -13,6 +14,8 @@ const MAX_CURSOR = 128; // browsers ignore larger cursor images
 /**
  * Draws what arrives over the data channels. Message format: native/tilecast.
  * Each monitor of the view has its own channels and its own place on the canvas.
+ * In the seamless mode each window has a view of its own; for menus and the like,
+ * drawn over another window, there is no pointer and no surface.
  */
 export class TileView {
   #canvas;
@@ -27,21 +30,24 @@ export class TileView {
   #shape = null;    // { width, height, hotX, hotY }
   #cursorScale = 0;
   #active = false;
+  #onSize;
   localPointer = false; // a mouse on this device moves the pointer: show it as the local cursor instead
 
   /**
    * @param {HTMLCanvasElement} canvas the picture
-   * @param {HTMLCanvasElement} pointer the remote mouse pointer, drawn over the picture
-   * @param {import('./viewport.js').Viewport} viewport
-   * @param {HTMLElement} surface takes the local cursor
+   * @param {HTMLCanvasElement?} pointer the remote mouse pointer, drawn over the picture
+   * @param {import('./viewport.js').Viewport?} viewport
+   * @param {HTMLElement?} surface takes the local cursor
+   * @param {{ onSize?(width: number, height: number): void }} hooks onSize: the capture has a new size
    */
-  constructor(canvas, pointer, viewport, surface) {
+  constructor(canvas, pointer, viewport, surface, { onSize } = {}) {
     this.#canvas = canvas;
     this.#context = canvas.getContext('2d', { alpha: false, desynchronized: true });
     this.#pointer = pointer;
     this.#viewport = viewport;
     this.#surface = surface;
-    viewport.onChange(() => this.#placePointer());
+    this.#onSize = onSize;
+    viewport?.onChange(() => this.#placePointer());
   }
 
   /** Prepares for a new connection. An unchanged size keeps the last picture on screen. */
@@ -49,7 +55,7 @@ export class TileView {
     if (this.#canvas.width !== width || this.#canvas.height !== height) Object.assign(this.#canvas, { width, height });
     this.#parts = parts ?? [{ left: 0, top: 0, width, height }];
     this.#active = true;
-    this.#pointer.hidden = true;
+    if (this.#pointer) this.#pointer.hidden = true;
     this.#channels.clear();
     this.#positions.clear();
     this.#position = null;
@@ -57,14 +63,15 @@ export class TileView {
 
   stop() {
     this.#active = false;
-    this.#pointer.hidden = true;
-    this.#surface.style.cursor = '';
+    if (this.#pointer) this.#pointer.hidden = true;
+    if (this.#surface) this.#surface.style.cursor = '';
   }
 
-  /** The channels of the monitor at this index of the view. */
-  attach(channel, index = 0) {
+  /** The channels of the monitor at this index of the view; `backlog` holds messages that arrived before. */
+  attach(channel, index = 0, backlog = []) {
     channel.binaryType = 'arraybuffer';
     if (!this.#channels.has(index)) this.#channels.set(index, { pending: [], drawing: Promise.resolve(), sequence: 0 });
+    for (const data of backlog) this.#receive(new DataView(data), channel, index);
     channel.onmessage = ({ data }) => this.#receive(new DataView(data), channel, index);
   }
 
@@ -89,6 +96,12 @@ export class TileView {
         state.pending.push({ move: { sx: left + sx, sy: top + sy, width, height, x: left + x, y: top + y } });
         break;
       }
+      case SIZE: {
+        // Only a window's capture changes its size; a monitor's view keeps the size of the offer.
+        if (!this.#onSize) break;
+        state.pending.push({ size: { width: view.getUint16(2, true), height: view.getUint16(4, true) } });
+        break;
+      }
       case END: {
         const steps = state.pending;
         state.pending = [];
@@ -103,6 +116,7 @@ export class TileView {
         const width = view.getUint16(2, true);
         const height = view.getUint16(4, true);
         this.#shape = { width, height, hotX: view.getUint16(6, true), hotY: view.getUint16(8, true) };
+        if (!this.#pointer) break;
         Object.assign(this.#pointer, { width, height });
         if (width && height) this.#pointer.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(view.buffer, SHAPE_HEADER), width, height), 0, 0);
         this.#cursorScale = 0;
@@ -130,6 +144,12 @@ export class TileView {
   async #draw(steps) {
     const bitmaps = await Promise.allSettled(steps.map(({ bitmap }) => bitmap));
     steps.forEach((step, index) => {
+      if (step.size) {
+        const { width, height } = step.size;
+        if (this.#canvas.width !== width || this.#canvas.height !== height) Object.assign(this.#canvas, { width, height });
+        this.#onSize(width, height);
+        return;
+      }
       if (step.move) {
         const { sx, sy, width, height, x, y } = step.move;
         this.#context.drawImage(this.#canvas, sx, sy, width, height, x, y, width, height);
@@ -143,6 +163,7 @@ export class TileView {
   }
 
   #placePointer() {
+    if (!this.#pointer || !this.#viewport) return;
     if (this.localPointer && Math.abs(this.#cursorScale - this.#viewport.scale) > 0.05) this.#updateCursor();
     const position = this.#position;
     this.#pointer.hidden = !this.#active || !position?.visible || this.localPointer;
@@ -153,6 +174,7 @@ export class TileView {
 
   /** The remote shape as the local cursor, at the picture's scale, so that a mouse here feels immediate. */
   #updateCursor() {
+    if (!this.#surface || !this.#pointer || !this.#viewport) return;
     const shape = this.#shape;
     if (!this.#active || !this.localPointer || !shape?.width) {
       this.#surface.style.cursor = this.#active && this.localPointer ? 'default' : '';

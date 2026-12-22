@@ -4,14 +4,17 @@
 import { EventEmitter } from 'node:events';
 import { createNonce, verify } from './auth.js';
 import { choices, resolve, sameView } from './layout.js';
+import { captured, describe, resized, toDesktop } from './seamless.js';
 
 const CLIENT_ID = /^[0-9a-f]{32}$/;
 const MAX_PENDING_APPROVALS = 3; // the LAN must not be able to flood the host with dialogs
 const MAX_CLIPBOARD = 1_000_000;
+const WINDOW_ID = /^\d{1,20}$/;
+const MAX_COORDINATE = 32767;
 
 /**
- * One session per client id: the WebSocket, the chosen view (one monitor or all,
- * see layout.js) and the stream.
+ * One session per client id: the WebSocket, the chosen view (one monitor, all, or
+ * single windows in the seamless mode; see layout.js and seamless.js) and the stream.
  *
  * Every message that needs a (re)start just updates `wanted`; a per-session loop
  * then brings the actual state in line. Switching monitors, reconnecting and
@@ -19,11 +22,12 @@ const MAX_CLIPBOARD = 1_000_000;
  *
  * Collaborators are injected so that this logic can be tested without Electron:
  *   monitors: { list() } + 'change' event
- *   openStream({ client, view, audio, method, chroma, key, onSignal, onEnded, onInput }):
- *     Promise<{ signal(message), clipboard(text), close() }>
+ *   openStream({ client, view, audio, method, chroma, key, onSignal, onEnded, onInput, onWindowEnded }):
+ *     Promise<{ signal(message), clipboard(text), close(), addWindow(window), removeWindow(id), updateWindow(window) }>
  *   approve(name, { known }): Promise<null | { control }>
- *   input: { apply(view, message), release() }
+ *   input: { apply(view, message), release(), activate(windowId), place(windowId, x, y, width, height) }
  *   clipboard: { read(), write(text) } + 'change' (text) event
+ *   windows (optional; offers the seamless mode): { list(), foreground, ready, watch(): stop } + 'change' event
  */
 export class SessionManager extends EventEmitter {
   #registry;
@@ -32,10 +36,11 @@ export class SessionManager extends EventEmitter {
   #approve;
   #input;
   #clipboard;
+  #windows;
   #sessions = new Map();
   #approvals = new Map();
 
-  constructor({ registry, monitors, openStream, approve, input, clipboard }) {
+  constructor({ registry, monitors, openStream, approve, input, clipboard, windows = null }) {
     super();
     this.#registry = registry;
     this.#monitors = monitors;
@@ -43,7 +48,11 @@ export class SessionManager extends EventEmitter {
     this.#approve = approve;
     this.#input = input;
     this.#clipboard = clipboard;
+    this.#windows = windows;
     monitors.on('change', () => this.#monitorsChanged());
+    windows?.on('change', () => {
+      for (const session of this.#sessions.values()) this.#syncWindows(session);
+    });
     clipboard.on('change', (text) => {
       for (const session of this.#sessions.values()) if (session.client.control) session.stream?.clipboard(text);
     });
@@ -73,6 +82,8 @@ export class SessionManager extends EventEmitter {
       } else if (['answer', 'ice', 'stats'].includes(message?.type) && session?.socket === socket) {
         // Late replies to an earlier offer must not reach the current connection.
         if (message.epoch === session.epoch) session.stream?.signal(message);
+      } else if (['share', 'auto', 'refresh'].includes(message?.type) && session?.socket === socket) {
+        this.#onWindowChoice(session, message);
       }
     });
     socket.on('close', () => {
@@ -158,7 +169,12 @@ export class SessionManager extends EventEmitter {
   #claim(client, socket) {
     let session = this.#sessions.get(client.id);
     if (!session) {
-      session = { id: client.id, client, socket: null, wanted: null, view: null, stream: null, epoch: 0, dirty: false, running: null, controlled: false };
+      session = {
+        id: client.id, client, socket: null, wanted: null, view: null, stream: null, epoch: 0, dirty: false, running: null, controlled: false,
+        // Seamless mode: the app windows the client chose, whether new ones are added by themselves,
+        // the windows known so far (to tell new ones), and what is being captured.
+        chosen: new Set(), auto: false, known: null, captured: new Map(), unwatch: null, windowsSent: null,
+      };
       this.#sessions.set(client.id, session);
     }
     session.client = client;
@@ -182,14 +198,100 @@ export class SessionManager extends EventEmitter {
     for (const session of this.#sessions.values()) {
       if (!session.socket) continue;
       this.#sendMonitors(session);
+      if (session.view?.seamless) {
+        // The desktop's rectangle may have changed; the windows stay.
+        session.view = this.#resolve(session.wanted?.monitor) ?? session.view;
+        this.#syncWindows(session);
+        continue;
+      }
       // Another size or position needs a new capture; a vanished monitor falls back to the primary one.
-      if (session.view && !sameView(resolve(this.#monitors.list(), session.wanted?.monitor), session.view)) this.#restart(session);
+      if (session.view && !sameView(this.#resolve(session.wanted?.monitor), session.view)) this.#restart(session);
     }
     this.emit('change');
   }
 
+  #resolve(id) {
+    return resolve(this.#monitors.list(), id, { seamless: Boolean(this.#windows) });
+  }
+
   #sendMonitors(session) {
-    send(session.socket, { type: 'monitors', monitors: choices(this.#monitors.list()), current: session.view?.id ?? null });
+    send(session.socket, { type: 'monitors', monitors: choices(this.#monitors.list(), { seamless: Boolean(this.#windows) }), current: session.view?.id ?? null });
+  }
+
+  /** The client opens or closes a window, or asks for a window's picture to be sent again. */
+  #onWindowChoice(session, message) {
+    if (message.type === 'auto') session.auto = message.on === true;
+    else if (!WINDOW_ID.test(message.id)) return;
+    else if (message.type === 'share') {
+      if (message.on !== true) session.chosen.delete(message.id);
+      else if (this.#windows?.list().some(({ id, kind }) => id === message.id && kind === 'app')) session.chosen.add(message.id);
+    } else if (message.type === 'refresh' && session.captured.has(message.id)) {
+      // The client lost the picture (its browser window was reloaded): capture the window anew.
+      session.captured.delete(message.id);
+      session.stream?.removeWindow(message.id);
+    }
+    this.#syncWindows(session);
+  }
+
+  /** Brings what a seamless session captures in line with the host's windows, and tells the client. */
+  #syncWindows(session) {
+    if (!session.view?.seamless || !session.stream || !session.socket) return;
+    const list = this.#windows.list();
+    const apps = list.filter(({ kind }) => kind === 'app');
+    if (!session.known) {
+      if (!this.#windows.ready) return; // winwatch has not reported yet: everything would look new
+      session.known = new Set(apps.map(({ id }) => id));
+    }
+    const present = new Set(list.map(({ id }) => id));
+    for (const id of session.known) if (!present.has(id)) session.known.delete(id);
+    for (const id of session.chosen) if (!present.has(id)) session.chosen.delete(id);
+    for (const { id, owner } of apps) {
+      if (session.known.has(id)) continue;
+      session.known.add(id);
+      // Dialogs come with the window that owns them, if that is chosen.
+      if (session.auto && !owner) session.chosen.add(id);
+    }
+
+    const next = new Map(captured(list, session.chosen).map((window) => [window.id, window]));
+    for (const id of session.captured.keys()) if (!next.has(id)) session.stream.removeWindow(id);
+    for (const window of next.values()) {
+      const previous = session.captured.get(window.id);
+      if (!previous) session.stream.addWindow(window);
+      else if (resized(previous, window)) session.stream.updateWindow(window);
+    }
+    session.captured = next;
+
+    const { x, y, width, height } = session.view;
+    const text = JSON.stringify({
+      type: 'windows',
+      desktop: { x, y, width, height },
+      foreground: this.#windows.foreground,
+      auto: session.auto,
+      windows: describe(list, [...next.values()], session.chosen),
+    });
+    if (text === session.windowsSent) return;
+    session.windowsSent = text;
+    if (session.socket.readyState === 1) session.socket.send(text);
+  }
+
+  /** Input in the seamless mode: positions are relative to a window, which may have to come to the front first. */
+  #seamlessInput(session, message) {
+    const [type, id] = message;
+    if (type === 'move') {
+      const window = session.captured.get(message[3]);
+      const point = window && !window.minimized && toDesktop(window, session.view, message[1], message[2]);
+      if (point && this.#input.apply(session.view, ['move', ...point])) session.controlled = true;
+    } else if (type === 'focus') {
+      const window = session.captured.get(id);
+      if (window?.kind === 'app' && (window.minimized || this.#windows.foreground !== id)) this.#input.activate(id);
+    } else if (type === 'place') {
+      const [, , ...place] = message;
+      const window = session.captured.get(id);
+      const valid = place.length === 4 && place.every((value) => Number.isInteger(value) && Math.abs(value) <= MAX_COORDINATE) && place[2] > 0 && place[3] > 0;
+      if (window?.kind === 'app' && !window.minimized && valid) this.#input.place(id, ...place);
+    } else if (this.#input.apply(session.view, message)) {
+      session.controlled = true;
+    }
   }
 
   #onInput(session, data) {
@@ -210,6 +312,8 @@ export class SessionManager extends EventEmitter {
         this.#clipboard.write(session.clipboard);
         session.clipboard = null;
       }
+    } else if (session.view?.seamless) {
+      if (Array.isArray(message)) this.#seamlessInput(session, message);
     } else if (session.view && this.#input.apply(session.view, message)) {
       session.controlled = true;
     }
@@ -227,6 +331,11 @@ export class SessionManager extends EventEmitter {
       session.dirty = false;
       session.stream?.close();
       session.stream = null;
+      session.unwatch?.();
+      session.unwatch = null;
+      session.captured = new Map();
+      session.known = null;
+      session.windowsSent = null;
       if (session.controlled) this.#input.release(); // nothing may stay pressed
       session.controlled = false;
       const { wanted, socket, client } = session;
@@ -237,8 +346,9 @@ export class SessionManager extends EventEmitter {
 
       try {
         send(socket, { type: 'status', state: 'starting' });
-        session.view = resolve(this.#monitors.list(), wanted.monitor);
+        session.view = this.#resolve(wanted.monitor);
         if (!session.view) throw new Error('no-monitor');
+        if (session.view.seamless) session.unwatch = this.#windows.watch();
         this.#sendMonitors(session);
         const epoch = ++session.epoch;
         const stream = await this.#openStream({
@@ -260,6 +370,12 @@ export class SessionManager extends EventEmitter {
           onInput: (data) => {
             if (session.epoch === epoch) this.#onInput(session, data);
           },
+          onWindowEnded: (id) => {
+            // The window has closed, or its capture failed: look again in a moment.
+            if (session.epoch !== epoch) return;
+            session.captured.delete(id);
+            setTimeout(() => session.epoch === epoch && this.#syncWindows(session), 1000);
+          },
         });
         if (session.dirty) {
           stream.close();
@@ -267,6 +383,7 @@ export class SessionManager extends EventEmitter {
         }
         session.stream = stream;
         if (client.control) stream.clipboard(this.#clipboard.read());
+        this.#syncWindows(session);
         this.emit('change');
       } catch (error) {
         console.error(`[${client.name}]`, error);

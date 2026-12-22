@@ -5,6 +5,7 @@
 // areas as copy commands and changed rectangles as JPEG images.
 //
 //   tilecast --rect <left> <top> <right> <bottom>   the display at these desktop coordinates (physical pixels)
+//   tilecast --window <hwnd>                        one window, even where others cover it (seamless mode)
 //   tilecast --test 2000x1000                       generates a test picture; needs no desktop
 //
 // stdin, one command per line; the process exits when stdin closes:
@@ -17,6 +18,7 @@
 //   3 shape   u8 type, u8 0, u16 w, h, hotX, hotY, RGBA pixels   of the mouse pointer
 //   4 pointer u8 type, u8 visible, u32 sequence, i16 x, y         top left corner of the shape
 //   5 move    u8 type, u8 0, u32 batch, u16 sourceX, sourceY, w, h, x, y
+//   6 size    u8 type, u8 0, u16 w, h                 a new picture of this size follows; forget the old one
 //
 // Within a batch, moves come first and are applied in order, then the tiles.
 //
@@ -28,6 +30,7 @@
 // to be sent into JPEG planes (see Gpu.h); the CPU only compresses them.
 
 #include "Gpu.h"
+#include "WindowSource.h"
 #include <ppl.h>
 #include <timeapi.h>
 #include <wincodec.h>
@@ -250,6 +253,7 @@ private:
         m_width = m_gpu->Width();
         m_height = m_gpu->Height();
         m_columns = (m_width + TileSize - 1) / TileSize;
+        Message(6).Add(static_cast<uint16_t>(m_width)).Add(static_cast<uint16_t>(m_height)).Send();
         m_tiles.clear();
         for (int y = 0; y < m_height; y += TileSize)
         {
@@ -495,9 +499,11 @@ int wmain(int argc, wchar_t** argv)
             if (place.right <= place.left || place.bottom <= place.top) throw std::runtime_error("empty rectangle");
             source = std::make_unique<DisplaySource>(place);
         }
+        else if (argc == 3 && wcscmp(argv[1], L"--window") == 0)
+            source = std::make_unique<WindowSource>(reinterpret_cast<HWND>(static_cast<uintptr_t>(_wcstoui64(argv[2], nullptr, 10))));
         else if (argc == 3 && wcscmp(argv[1], L"--test") == 0 && swscanf_s(argv[2], L"%dx%d", &width, &height) == 2 && width >= 300 && height >= 400)
             source = std::make_unique<TestSource>(width, height);
-        else throw std::runtime_error("usage: tilecast --rect <left> <top> <right> <bottom> | --test <width>x<height>");
+        else throw std::runtime_error("usage: tilecast --rect <left> <top> <right> <bottom> | --window <hwnd> | --test <width>x<height>");
 
         static Control control;
         std::thread(ReadCommands, std::ref(control)).detach();
@@ -506,6 +512,11 @@ int wmain(int argc, wchar_t** argv)
     catch (const std::exception& error)
     {
         std::cerr << error.what() << std::endl;
+        _exit(1);
+    }
+    catch (const winrt::hresult_error& error)
+    {
+        std::wcerr << L"Windows.Graphics.Capture: " << error.message().c_str() << std::endl;
         _exit(1);
     }
     _exit(0);  // the stdin thread may still sit in a blocking read

@@ -1,0 +1,20 @@
+<!doctype html>
+<!-- Copyright 2026 KasaParasol -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Seamless mode: one host window. The page that opened it draws here and takes the input (see seamless.js). -->
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>LiteRemote</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body class="popup">
+  <div id="stage"></div>
+  <canvas id="pointer" hidden></canvas>
+  <div id="surface" tabindex="-1"></div>
+  <textarea id="ime" aria-label="キーボード入力" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
+  <button id="notice" hidden></button>
+  <script type="module" src="/window.js"></script>
+</body>
+</html>

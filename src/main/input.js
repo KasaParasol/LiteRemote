@@ -91,6 +91,16 @@ export class InputInjector {
     if (this.#child) this.#write('release');
   }
 
+  /** Brings a window to the front (seamless mode). In line with the input, so that a click lands on it. */
+  activate(windowId) {
+    this.#write(`activate ${windowId}`);
+  }
+
+  /** Moves and sizes a window's visible frame (seamless mode). */
+  place(windowId, x, y, width, height) {
+    this.#write(`place ${windowId} ${x} ${y} ${width} ${height}`);
+  }
+
   stop() {
     this.#child?.stdin.end();
     this.#child = null;
@@ -122,6 +132,14 @@ export class LoggedInput {
 
   release() {
     console.log('[input] release');
+  }
+
+  activate(windowId) {
+    console.log(`[input] activate ${windowId}`);
+  }
+
+  place(windowId, x, y, width, height) {
+    console.log(`[input] place ${windowId} ${x} ${y} ${width} ${height}`);
   }
 
   stop() {}

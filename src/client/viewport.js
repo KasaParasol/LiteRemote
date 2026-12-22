@@ -9,6 +9,7 @@ const MAX_ZOOM = 8;
  */
 export class Viewport {
   #elements;
+  #window;
   #listeners = new Set();
   #width = 0;
   #height = 0;
@@ -17,10 +18,14 @@ export class Viewport {
   left = 0;
   top = 0;
 
-  /** @param {HTMLElement[]} elements shown at the picture's size and moved together */
-  constructor(elements) {
+  /**
+   * @param {HTMLElement[]} elements shown at the picture's size and moved together
+   * @param {Window} win the window they are in (seamless mode: a browser window per host window)
+   */
+  constructor(elements, win = window) {
     this.#elements = elements;
-    addEventListener('resize', () => this.layout());
+    this.#window = win;
+    win.addEventListener('resize', () => this.layout());
   }
 
   get width() { return this.#width; }
@@ -58,6 +63,7 @@ export class Viewport {
 
   layout() {
     if (!this.#width) return;
+    const { innerWidth, innerHeight } = this.#window;
     const centerX = (innerWidth / 2 - this.left) / this.scale;
     const centerY = (innerHeight / 2 - this.top) / this.scale;
     this.#place();
@@ -79,11 +85,12 @@ export class Viewport {
   }
 
   #place() {
-    this.scale = Math.min(innerWidth / this.#width, innerHeight / this.#height) * this.#zoom;
+    this.scale = Math.min(this.#window.innerWidth / this.#width, this.#window.innerHeight / this.#height) * this.#zoom;
   }
 
   /** Centers what is smaller than the window; never leaves a gap where the picture is larger. */
   #apply() {
+    const { innerWidth, innerHeight } = this.#window;
     const width = this.#width * this.scale;
     const height = this.#height * this.scale;
     this.left = width <= innerWidth ? (innerWidth - width) / 2 : Math.min(0, Math.max(innerWidth - width, this.left));

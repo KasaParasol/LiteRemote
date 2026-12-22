@@ -10,7 +10,7 @@ import electron from 'electron';
 
 const root = path.resolve(import.meta.dirname, '../..');
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'lr-e2e-'));
-const PORT = 18080 + (process.argv[1].endsWith('tiles.js') ? 10 : 0); // each scenario on its own port
+const PORT = 18080 + ({ 'tiles.js': 10, 'seamless.js': 20 }[path.basename(process.argv[1])] ?? 0); // each scenario on its own port
 const CHROME = ['C:/Program Files/Google/Chrome/Application/chrome.exe', 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'].find(fs.existsSync);
 const children = [];
 
@@ -50,7 +50,7 @@ export async function openChrome(name, url, args) {
   });
   await send('Page.navigate', { url });
   await until(`${name} loaded`, () => evaluate('document.readyState === "complete" && location.href !== "about:blank"'));
-  return { send, evaluate, dialogs };
+  return { send, evaluate, dialogs, port };
 }
 
 export async function attach(name, port, pick) {

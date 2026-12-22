@@ -7,20 +7,29 @@
 // x, y, width and height enclose the parts on the desktop (physical pixels);
 // left and top place each part within that rectangle. Input positions are
 // fractions of the whole rectangle.
+//
+// The seamless mode (see seamless.js) is a view as well, without parts: its
+// rectangle is the whole desktop, and the windows to show come and go.
 
 export const ALL = 'all';
+export const SEAMLESS = 'windows';
+const SEAMLESS_NAME = '[実験段階] ウィンドウごと（シームレス）';
 
-/** The choices to offer, with "all" first when there is more than one monitor. */
-export function choices(monitors) {
+/** The choices to offer, with "all" first when there is more than one monitor, and the seamless mode last. */
+export function choices(monitors, { seamless = false } = {}) {
   const list = monitors.map(({ id, name, width, height, primary }) => ({ id, name, width, height, primary }));
-  if (monitors.length < 2) return list;
+  const extra = seamless && monitors.length > 0 ? [{ id: SEAMLESS, name: SEAMLESS_NAME, ...size(bounds(monitors)), primary: false }] : [];
+  if (monitors.length < 2) return [...list, ...extra];
   const { width, height } = bounds(monitors);
-  return [{ id: ALL, name: 'すべてのディスプレイ', width, height, primary: false }, ...list];
+  return [{ id: ALL, name: 'すべてのディスプレイ', width, height, primary: false }, ...list, ...extra];
 }
 
+const size = ({ width, height }) => ({ width, height });
+
 /** The view for a choice; an unknown or missing choice means the primary monitor. */
-export function resolve(monitors, id) {
+export function resolve(monitors, id, { seamless = false } = {}) {
   if (monitors.length === 0) return null;
+  if (id === SEAMLESS && seamless) return { id: SEAMLESS, name: SEAMLESS_NAME, seamless: true, ...bounds(monitors), parts: [] };
   const chosen = id === ALL && monitors.length > 1
     ? monitors
     : [monitors.find((monitor) => monitor.id === id) ?? monitors.find(({ primary }) => primary) ?? monitors[0]];
