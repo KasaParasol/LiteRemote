@@ -57,6 +57,13 @@ await runScenario(async ({ host, url }) => {
     throw new Error(log.join(' | '));
   });
 
+  // Positions are independent; sizes follow. The mock host window stays at 700, 360.
+  await popup.evaluate('moveTo(screenX + 300, screenY + 100)');
+  await sleep(1500);
+  assert.ok(!inputLog(host).some((line) => line.startsWith('place ')), 'moving here must not move the host window');
+  await popup.evaluate('resizeTo(outerWidth + 100, outerHeight)');
+  await until('host window sized', () => inputLog(host).find((line) => /^place 1002 700 360 \d+ 480$/.test(line)) ?? (() => { throw new Error(inputLog(host).join(' | ')); })());
+
   // A window that opens on the host opens here by itself, and closes with it.
   await until('new window opened', async () => (await popups(client.port)).includes('時々出るウィンドウ'), 30_000);
   await until('new window closed', async () => !(await popups(client.port)).includes('時々出るウィンドウ'), 30_000);

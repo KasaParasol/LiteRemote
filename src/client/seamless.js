@@ -6,7 +6,7 @@ import { TileView } from './tiles.js';
 import { Viewport } from './viewport.js';
 
 const POLL_MS = 250;
-const USER_PLACE_GRACE_MS = 1000; // while the user moves or sizes a browser window, the host's position does not move it back
+const USER_RESIZE_GRACE_MS = 1000; // while the user sizes a browser window, the host's size does not change it back
 const RESIZE_SETTLE_MS = 300;
 const PENDING_MS = 5000;          // how long a window opened here waits for the host to capture it
 const NAME_PREFIX = 'literemote-';
@@ -300,7 +300,7 @@ export class Seamless {
       active: () => true,
     });
     popup.input.setEnabled(this.control);
-    popup.hostFrame = null;
+    popup.hostSize = null;
     this.#layout(popup);
     this.#mountPictures();
     popup.surface.focus({ preventScroll: true });
@@ -333,7 +333,12 @@ export class Seamless {
     }
   }
 
-  /** Sizes and places a browser window as its host window, when that has moved. */
+  /**
+   * Sizes a browser window as its host window, whenever that changes size. It is
+   * placed where the host window is only once, when it opens: afterwards the
+   * positions here and on the host are independent, since this screen may be
+   * larger than the host's and a position here may lie off the host's desktop.
+   */
   #layout(popup) {
     const window = this.#windows.get(popup.id);
     const { win } = popup;
@@ -344,38 +349,27 @@ export class Seamless {
     // A minimized window is reported tiny and far away: keep the last picture where it is.
     if (window.minimized) return;
     popup.viewport.setContent(window.width || 1, window.height || 1);
-    const frame = { x: window.x, y: window.y, width: window.width, height: window.height };
-    if (popup.hostFrame && sameRect(frame, popup.hostFrame, 0)) return;
-    popup.hostFrame = frame;
-    if (performance.now() - popup.userPlacedAt < USER_PLACE_GRACE_MS) return;
+    const size = { width: window.width, height: window.height };
+    if (popup.hostSize && popup.hostSize.width === size.width && popup.hostSize.height === size.height && popup.placed) return;
+    popup.hostSize = size;
+    if (performance.now() - popup.userResizedAt < USER_RESIZE_GRACE_MS) return;
 
-    const target = this.#placement(frame);
+    const target = this.#placement(window);
     const chrome = chromeOf(win);
     if (Math.abs(win.innerWidth - target.width) > 2 || Math.abs(win.innerHeight - target.height) > 2) {
       win.resizeTo(target.width + chrome.width, target.height + chrome.height);
     }
-    const left = target.left - chrome.left;
-    const top = target.top - chrome.top;
-    if (Math.abs(win.screenX - left) > 2 || Math.abs(win.screenY - top) > 2) win.moveTo(left, top);
-    popup.expected = { x: left, y: top, width: target.width, height: target.height };
+    popup.expected = { width: target.width, height: target.height };
+    if (popup.placed) return;
+    // The first time: where the host window is, now that the size of the browser's frame is known.
+    popup.placed = true;
+    win.moveTo(target.left - chrome.left, target.top - chrome.top);
   }
 
-  /** Notices browser windows that were closed or moved here. */
+  /** Notices browser windows that were closed here. */
   #poll() {
     for (const popup of [...this.#popups.values()]) {
-      const { win } = popup;
-      if (!win || win.closed) {
-        this.close(popup.id);
-        continue;
-      }
-      const expected = popup.expected;
-      if (!expected || !popup.stage) continue;
-      if (Math.abs(win.screenX - expected.x) > 2 || Math.abs(win.screenY - expected.y) > 2) {
-        expected.x = win.screenX;
-        expected.y = win.screenY;
-        popup.userPlacedAt = performance.now();
-        this.#place(popup);
-      }
+      if (!popup.win || popup.win.closed) this.close(popup.id);
     }
     if (this.#popups.size === 0) {
       clearInterval(this.#timer);
@@ -388,24 +382,17 @@ export class Seamless {
     if (!expected || (Math.abs(win.innerWidth - expected.width) <= 2 && Math.abs(win.innerHeight - expected.height) <= 2)) return;
     expected.width = win.innerWidth;
     expected.height = win.innerHeight;
-    popup.userPlacedAt = performance.now();
+    popup.userResizedAt = performance.now();
     win.clearTimeout(popup.resizeTimer);
-    popup.resizeTimer = win.setTimeout(() => this.#place(popup), RESIZE_SETTLE_MS);
+    popup.resizeTimer = win.setTimeout(() => this.#resizeHost(popup), RESIZE_SETTLE_MS);
   }
 
-  /** The user moved or sized a browser window here: the host window follows. */
-  #place(popup) {
-    if (!this.control || !popup.win || popup.win.closed) return;
-    const { win } = popup;
+  /** The user sized a browser window here: the host window gets the same size, and stays where it is. */
+  #resizeHost(popup) {
+    const window = this.#windows.get(popup.id);
+    if (!this.control || !window || window.minimized || !popup.win || popup.win.closed) return;
     const scale = this.#scale();
-    const chrome = chromeOf(win);
-    const left = win.screenX + chrome.left - (screen.availLeft ?? 0);
-    const top = win.screenY + chrome.top - (screen.availTop ?? 0);
-    this.#hooks.sendInput([
-      'place', popup.id,
-      Math.round(this.#desktop.x + left * scale), Math.round(this.#desktop.y + top * scale),
-      Math.round(win.innerWidth * scale), Math.round(win.innerHeight * scale),
-    ]);
+    this.#hooks.sendInput(['place', popup.id, window.x, window.y, Math.round(popup.win.innerWidth * scale), Math.round(popup.win.innerHeight * scale)]);
   }
 
   #focus(id) {
@@ -422,9 +409,10 @@ class Popup {
   notice = null;
   viewport = null;
   input = null;
-  hostFrame = null;  // the host window's frame as last applied
-  expected = null;   // where this window should be (screen position and content size), to tell the user's changes
-  userPlacedAt = -Infinity;
+  hostSize = null;   // the host window's size as last applied
+  placed = false;    // moved to the host window's position once, after opening
+  expected = null;   // the content size this window should have, to tell the user's changes
+  userResizedAt = -Infinity;
   resizeTimer = 0;
 
   constructor(id) {
@@ -546,6 +534,3 @@ function chromeOf(win) {
   return { width, height, left, top: Math.max(0, height - left) };
 }
 
-function sameRect(a, b, tolerance) {
-  return ['x', 'y', 'width', 'height'].every((key) => Math.abs(a[key] - b[key]) <= tolerance);
-}
