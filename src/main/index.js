@@ -11,12 +11,13 @@ import QRCode from 'qrcode';
 import { ClientRegistry } from './clients.js';
 import { ClipboardSync } from './clipboard.js';
 import { InputInjector, LoggedInput } from './input.js';
-import { MockMonitors } from './mock-monitors.js';
+import { MockMonitors, MockVirtualDisplays } from './mock-monitors.js';
 import { Monitors } from './monitors.js';
 import { HttpServer } from './server.js';
 import { SessionManager } from './sessions.js';
 import { Settings } from './settings.js';
 import { createStreamOpener } from './stream-window.js';
+import { DriverDisplays, MissingDisplays } from './virtual-displays.js';
 import { MockWindows, Windows } from './windows.js';
 
 const TITLE = 'LiteRemote';
@@ -28,6 +29,7 @@ const { values: options } = parseArgs({
     host: { type: 'string' },                             // address to listen on; default: all
     'mock-display': { type: 'boolean', default: false },  // development: stream test pictures, log input instead of injecting it
     'auto-approve': { type: 'boolean', default: false },  // development: approve with control, no dialog
+    'mock-no-driver': { type: 'boolean', default: false }, // development, with --mock-display: as if the virtual display driver were not installed
     'data-dir': { type: 'string' },
     'cert-dir': { type: 'string' },                       // server.crt and server.key; default: <app>/certs
     http: { type: 'boolean', default: false },            // plain http even with a certificate
@@ -63,7 +65,9 @@ async function main() {
   const mock = options['mock-display'];
   const monitors = mock ? new MockMonitors(root) : new Monitors();
   const windows = mock ? new MockWindows(monitors) : seamlessWindows();
-  const input = mock ? new LoggedInput() : new InputInjector(path.join(root, 'build', 'inputctl.exe'));
+  const displays = mock ? new MockVirtualDisplays(monitors, { installed: !options['mock-no-driver'] }) : virtualDisplays();
+  // Mock windows move when told to, so that the seamless mode can be tried out.
+  const input = mock ? new LoggedInput({ onPlace: (id, frame) => windows.place(id, frame) }) : new InputInjector(path.join(root, 'build', 'inputctl.exe'));
   const clipboardSync = new ClipboardSync(mock ? memoryClipboard() : clipboard);
   const registry = new ClientRegistry(path.join(app.getPath('userData'), 'clients.json'));
   const settings = new Settings(path.join(app.getPath('userData'), 'settings.json'));
@@ -77,7 +81,7 @@ async function main() {
     windows,
     onStats: (client, stats) => toWindow('stats', { id: client.id, stats }),
   });
-  const sessions = new SessionManager({ registry, monitors, windows, openStream, approve, input, clipboard: clipboardSync });
+  const sessions = new SessionManager({ registry, monitors, windows, displays, openStream, approve, input, clipboard: clipboardSync });
 
   const tls = loadCertificate();
   const server = new HttpServer(path.join(root, 'src', 'client'), { tls });
@@ -90,6 +94,7 @@ async function main() {
       return { url, qr: await QRCode.toDataURL(url, { margin: 1, width: 180 }) };
     })),
     clients: sessions.list(),
+    displays: sessions.displayStatus(),
     settings: settings.values,
     certificate: tls ? { fingerprint: tls.fingerprint, validTo: tls.validTo } : null,
   });
@@ -99,6 +104,7 @@ async function main() {
     tray?.setToolTip(controlled > 0 ? `${TITLE}（${controlled} 台が操作可能な状態で接続中）` : TITLE);
   };
   sessions.on('change', publish);
+  displays.probe().then(publish); // asked again whenever a client wants a virtual display
   ipcMain.handle('ui:state', state);
   ipcMain.handle('ui:forget', (_event, id) => sessions.forget(id));
   ipcMain.handle('ui:control', (_event, id, allowed) => sessions.setControl(id, allowed === true));
@@ -114,6 +120,7 @@ async function main() {
   app.on('before-quit', () => {
     quitting = true;
     server.close();
+    sessions.stop(); // before the input: it puts windows back
     input.stop();
     clipboardSync.stop();
   });
@@ -126,6 +133,14 @@ function seamlessWindows() {
   if (fs.existsSync(exe)) return new Windows(exe);
   console.warn(`${exe} is missing; run npm run build:native to offer the seamless mode`);
   return null;
+}
+
+/** The virtual display driver (see native/driver). Without it, choosing a virtual display tells the client what is missing. */
+function virtualDisplays() {
+  const exe = path.join(root, 'build', 'displayctl.exe');
+  if (fs.existsSync(exe)) return new DriverDisplays(exe);
+  console.warn(`${exe} is missing; run npm run build:native for virtual displays`);
+  return new MissingDisplays();
 }
 
 /** The certificate from scripts/generate-cert.ps1, if there is one and --http is not given. */

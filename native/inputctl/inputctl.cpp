@@ -14,6 +14,10 @@
 //   release                         lets go of every key and button still held
 //   activate <hwnd>                 brings the window to the front and gives it the focus (seamless mode)
 //   place <hwnd> <x> <y> <w> <h>    moves and sizes the window's visible frame (physical pixels)
+//   relocate <hwnd> <x> <y> <w> <h> <maximize 0|1>
+//                                   moves a window to another display (seamless mode): like place,
+//                                   also for a maximized window; with maximize 1 it is then maximized
+//                                   on the display that holds this rectangle
 //
 // stdout: "ready" once started. Problems are reported on stderr.
 //
@@ -180,6 +184,28 @@ public:
                      SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
     }
 
+    /// Like Place, but also for a maximized window, which is restored first. With
+    /// maximize, the window ends up maximized on the display containing the rectangle.
+    void Relocate(HWND window, int x, int y, int width, int height, bool maximize)
+    {
+        if (!IsWindow(window) || IsIconic(window) || width < 1 || height < 1) return;
+        if (IsZoomed(window)) ShowWindow(window, SW_SHOWNOACTIVATE);  // restores without activating
+        if (maximize)
+        {
+            // Keep the restored size where it fits, so that un-maximizing later looks normal.
+            RECT frame;
+            if (FAILED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame)))) GetWindowRect(window, &frame);
+            const int w = std::min(width, static_cast<int>(frame.right - frame.left));
+            const int h = std::min(height, static_cast<int>(frame.bottom - frame.top));
+            Place(window, x + (width - w) / 2, y + (height - h) / 2, std::max(1, w), std::max(1, h));
+            ShowWindow(window, SW_MAXIMIZE);
+        }
+        else
+        {
+            Place(window, x, y, width, height);
+        }
+    }
+
     void Release()
     {
         for (int id : std::set<int>(m_keys)) KeyStroke(id & 0xFF, (id & 0x100) != 0, false);
@@ -255,6 +281,13 @@ int main()
                 int x, y, width, height;
                 if (input >> window >> x >> y >> width >> height)
                     injector.Place(reinterpret_cast<HWND>(static_cast<uintptr_t>(window)), x, y, width, height);
+            }
+            else if (command == "relocate")
+            {
+                unsigned long long window;
+                int x, y, width, height, maximize;
+                if (input >> window >> x >> y >> width >> height >> maximize)
+                    injector.Relocate(reinterpret_cast<HWND>(static_cast<uintptr_t>(window)), x, y, width, height, maximize != 0);
             }
         }
         catch (const std::exception& error)

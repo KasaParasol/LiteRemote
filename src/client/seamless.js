@@ -6,8 +6,9 @@ import { TileView } from './tiles.js';
 import { Viewport } from './viewport.js';
 
 const POLL_MS = 250;
-const USER_RESIZE_GRACE_MS = 1000; // while the user sizes a browser window, the host's size does not change it back
+const USER_RESIZE_GRACE_MS = 1000; // while the user moves or sizes a browser window, the host's frame does not change it back
 const RESIZE_SETTLE_MS = 300;
+const MOVE_SETTLE_MS = 500;       // a moveTo may take effect late; until then the position is not the user's doing
 const PENDING_MS = 5000;          // how long a window opened here waits for the host to capture it
 const NAME_PREFIX = 'literemote-';
 
@@ -17,11 +18,17 @@ const NAME_PREFIX = 'literemote-';
  * scaled so that the host's desktop fits this screen. This page keeps the
  * connection, draws into those windows and takes their input.
  *
+ * Usually the host has added a virtual display of this screen's size and moved
+ * the windows onto it ("sync"): the desktop is then that display, this screen
+ * shows it 1:1, and positions are kept in step both ways. Without one (no driver
+ * on the host, or no permission to control it), the desktop is the host's whole
+ * desktop, a window is placed only when it opens, and only sizes are kept in step.
+ *
  * Menus, drop-down lists and tooltips ("overlays") are drawn into the browser
  * window of the app window they belong to, at their place relative to it.
  *
  * Messages from the host (see src/main/seamless.js):
- *   update({ desktop, foreground, auto, windows: [{ id, kind, title, x, y, width, height, minimized, owner, parent, chosen, captured }] })
+ *   update({ desktop, sync, foreground, auto, windows: [{ id, kind, title, x, y, width, height, minimized, owner, parent, chosen, captured }] })
  *   attachChannel(channel)     tiles-w<id> and pointer-w<id>, for the changed-rectangle method
  *   setTracks([{ id, mid }])   which video receiver shows which window, for the video method
  */
@@ -29,6 +36,7 @@ export class Seamless {
   #hooks;
   #method = 'tiles';
   #desktop = null;
+  #sync = false;         // the desktop is a virtual display of this screen: positions are kept in step
   #windows = new Map();  // id -> what the host says about it
   #pictures = new Map(); // id -> Picture, for every captured window
   #popups = new Map();   // id -> Popup, for app windows
@@ -96,8 +104,9 @@ export class Seamless {
 
   // ---------------------------------------------------------- from the host
 
-  update({ desktop, windows, auto }) {
+  update({ desktop, windows, auto, sync }) {
     this.#desktop = desktop;
+    this.#sync = sync === true;
     this.#windows = new Map(windows.map((window) => [window.id, window]));
     if (this.#auto !== null && auto !== this.#auto) this.#hooks.send({ type: 'auto', on: this.#auto });
 
@@ -223,18 +232,33 @@ export class Seamless {
 
   // ------------------------------------------------------------ the windows
 
-  /** Host pixels per CSS pixel here: the host's desktop fits this screen, and is not shown larger than its pixels. */
+  /**
+   * Host pixels per CSS pixel here. In step, the host's virtual display is this
+   * whole screen. Otherwise the host's desktop fits the usable part of this
+   * screen, and is not shown larger than its pixels.
+   */
   #scale() {
     const { width, height } = this.#desktop;
+    if (this.#sync) {
+      const { cssWidth, cssHeight } = screenSize();
+      return Math.max(width / cssWidth, height / cssHeight);
+    }
     return Math.max(width / screen.availWidth, height / screen.availHeight, 1 / devicePixelRatio);
+  }
+
+  /** Where the desktop's top left corner is on this screen, in CSS pixels. */
+  #origin() {
+    // Only one screen here is considered: the one this page is on.
+    return this.#sync ? { left: screen.left ?? 0, top: screen.top ?? 0 } : { left: screen.availLeft ?? 0, top: screen.availTop ?? 0 };
   }
 
   /** Where a host window's content goes on this screen, in CSS pixels. */
   #placement({ x, y, width, height }) {
     const scale = this.#scale();
+    const origin = this.#origin();
     return {
-      left: Math.round((screen.availLeft ?? 0) + (x - this.#desktop.x) / scale),
-      top: Math.round((screen.availTop ?? 0) + (y - this.#desktop.y) / scale),
+      left: Math.round(origin.left + (x - this.#desktop.x) / scale),
+      top: Math.round(origin.top + (y - this.#desktop.y) / scale),
       width: Math.max(80, Math.round(width / scale)),
       height: Math.max(40, Math.round(height / scale)),
     };
@@ -300,7 +324,7 @@ export class Seamless {
       active: () => true,
     });
     popup.input.setEnabled(this.control);
-    popup.hostSize = null;
+    popup.hostFrame = null;
     this.#layout(popup);
     this.#mountPictures();
     popup.surface.focus({ preventScroll: true });
@@ -334,10 +358,11 @@ export class Seamless {
   }
 
   /**
-   * Sizes a browser window as its host window, whenever that changes size. It is
-   * placed where the host window is only once, when it opens: afterwards the
-   * positions here and on the host are independent, since this screen may be
-   * larger than the host's and a position here may lie off the host's desktop.
+   * Sizes a browser window as its host window, whenever that changes size. In
+   * step, it is also moved whenever the host window moves. Otherwise it is placed
+   * where the host window is only once, when it opens: afterwards the positions
+   * here and on the host are independent, since this screen may be larger than the
+   * host's and a position here may lie off the host's desktop.
    */
   #layout(popup) {
     const window = this.#windows.get(popup.id);
@@ -349,27 +374,58 @@ export class Seamless {
     // A minimized window is reported tiny and far away: keep the last picture where it is.
     if (window.minimized) return;
     popup.viewport.setContent(window.width || 1, window.height || 1);
-    const size = { width: window.width, height: window.height };
-    if (popup.hostSize && popup.hostSize.width === size.width && popup.hostSize.height === size.height && popup.placed) return;
-    popup.hostSize = size;
-    if (performance.now() - popup.userResizedAt < USER_RESIZE_GRACE_MS) return;
+    const frame = { x: window.x, y: window.y, width: window.width, height: window.height };
+    const previous = popup.hostFrame;
+    const resized = !previous || previous.width !== frame.width || previous.height !== frame.height;
+    const moved = !previous || previous.x !== frame.x || previous.y !== frame.y;
+    if (popup.placed && !resized && !(this.#sync && moved)) return;
+    popup.hostFrame = frame;
+    if (performance.now() - popup.userChangedAt < USER_RESIZE_GRACE_MS) return;
 
     const target = this.#placement(window);
     const chrome = chromeOf(win);
     if (Math.abs(win.innerWidth - target.width) > 2 || Math.abs(win.innerHeight - target.height) > 2) {
       win.resizeTo(target.width + chrome.width, target.height + chrome.height);
     }
-    popup.expected = { width: target.width, height: target.height };
-    if (popup.placed) return;
-    // The first time: where the host window is, now that the size of the browser's frame is known.
+    popup.expected = { ...popup.expected, width: target.width, height: target.height };
+    if (popup.placed && !this.#sync) return;
+    // The first time (now that the size of the browser's frame is known), and in step every time: where the host window is.
     popup.placed = true;
-    win.moveTo(target.left - chrome.left, target.top - chrome.top);
+    const left = target.left - chrome.left;
+    const top = target.top - chrome.top;
+    if (Math.abs(win.screenX - left) > 2 || Math.abs(win.screenY - top) > 2) {
+      win.moveTo(left, top);
+      popup.movedAt = performance.now();
+      popup.settled = false;
+    }
+    Object.assign(popup.expected, { x: left, y: top });
   }
 
-  /** Notices browser windows that were closed here. */
+  /** Notices browser windows that were closed here, and, in step, those moved here. */
   #poll() {
+    const now = performance.now();
     for (const popup of [...this.#popups.values()]) {
-      if (!popup.win || popup.win.closed) this.close(popup.id);
+      const { win, expected } = popup;
+      if (!win || win.closed) {
+        this.close(popup.id);
+        continue;
+      }
+      if (!this.#sync || !expected || expected.x === undefined || !popup.stage || now - popup.movedAt < MOVE_SETTLE_MS) continue;
+      if (!popup.settled) {
+        // Where the browser actually put it after moveTo, which may differ a little
+        // (its frame is estimated, and it keeps windows on the screen). Taking that
+        // for the user's doing would move the host window, and then this one again.
+        popup.settled = true;
+        expected.x = win.screenX;
+        expected.y = win.screenY;
+        continue;
+      }
+      if (Math.abs(win.screenX - expected.x) > 2 || Math.abs(win.screenY - expected.y) > 2) {
+        expected.x = win.screenX;
+        expected.y = win.screenY;
+        popup.userChangedAt = now;
+        this.#placeHost(popup);
+      }
     }
     if (this.#popups.size === 0) {
       clearInterval(this.#timer);
@@ -382,17 +438,28 @@ export class Seamless {
     if (!expected || (Math.abs(win.innerWidth - expected.width) <= 2 && Math.abs(win.innerHeight - expected.height) <= 2)) return;
     expected.width = win.innerWidth;
     expected.height = win.innerHeight;
-    popup.userResizedAt = performance.now();
+    popup.userChangedAt = performance.now();
     win.clearTimeout(popup.resizeTimer);
-    popup.resizeTimer = win.setTimeout(() => this.#resizeHost(popup), RESIZE_SETTLE_MS);
+    popup.resizeTimer = win.setTimeout(() => this.#placeHost(popup), RESIZE_SETTLE_MS);
   }
 
-  /** The user sized a browser window here: the host window gets the same size, and stays where it is. */
-  #resizeHost(popup) {
+  /**
+   * The user moved or sized a browser window here. The host window gets the same
+   * size; in step it also moves to the same place, otherwise it stays where it is.
+   */
+  #placeHost(popup) {
     const window = this.#windows.get(popup.id);
-    if (!this.control || !window || window.minimized || !popup.win || popup.win.closed) return;
+    const { win } = popup;
+    if (!this.control || !window || window.minimized || !win || win.closed) return;
     const scale = this.#scale();
-    this.#hooks.sendInput(['place', popup.id, window.x, window.y, Math.round(popup.win.innerWidth * scale), Math.round(popup.win.innerHeight * scale)]);
+    let { x, y } = window;
+    if (this.#sync) {
+      const chrome = chromeOf(win);
+      const origin = this.#origin();
+      x = Math.round(this.#desktop.x + (win.screenX + chrome.left - origin.left) * scale);
+      y = Math.round(this.#desktop.y + (win.screenY + chrome.top - origin.top) * scale);
+    }
+    this.#hooks.sendInput(['place', popup.id, x, y, Math.round(win.innerWidth * scale), Math.round(win.innerHeight * scale)]);
   }
 
   #focus(id) {
@@ -409,10 +476,12 @@ class Popup {
   notice = null;
   viewport = null;
   input = null;
-  hostSize = null;   // the host window's size as last applied
-  placed = false;    // moved to the host window's position once, after opening
-  expected = null;   // the content size this window should have, to tell the user's changes
-  userResizedAt = -Infinity;
+  hostFrame = null;  // the host window's frame as last applied
+  placed = false;    // moved to the host window's position, at least once after opening
+  expected = null;   // the content size (and in step the screen position) this window should have, to tell the user's changes
+  userChangedAt = -Infinity;
+  movedAt = -Infinity;
+  settled = true;    // the last moveTo here has taken effect, and its result is in expected
   resizeTimer = 0;
 
   constructor(id) {
@@ -524,6 +593,14 @@ class Picture {
     this.video.srcObject = this.track ? new MediaStream([this.track]) : null;
     if (this.track) this.video.play().catch(() => {});
   }
+}
+
+/** This screen in CSS pixels, the same way the page reports it to the host (see measureScreen in client.js). */
+function screenSize() {
+  let { width, height } = screen;
+  const landscape = matchMedia('(orientation: landscape)').matches;
+  if (landscape ? width < height : width > height) [width, height] = [height, width];
+  return { cssWidth: width, cssHeight: height };
 }
 
 function chromeOf(win) {

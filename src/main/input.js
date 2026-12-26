@@ -101,6 +101,11 @@ export class InputInjector {
     this.#write(`place ${windowId} ${x} ${y} ${width} ${height}`);
   }
 
+  /** Moves a window to another display (seamless mode), maximized there or not; also a maximized one. */
+  relocate(windowId, { x, y, width, height, maximized }) {
+    this.#write(`relocate ${windowId} ${x} ${y} ${width} ${height} ${maximized ? 1 : 0}`);
+  }
+
   stop() {
     this.#child?.stdin.end();
     this.#child = null;
@@ -122,8 +127,14 @@ export class InputInjector {
   }
 }
 
-/** Development stand-in (--mock-display): logs what would have been injected. */
+/** Development stand-in (--mock-display): logs what would have been injected. `onPlace` moves mock windows. */
 export class LoggedInput {
+  #onPlace;
+
+  constructor({ onPlace = () => {} } = {}) {
+    this.#onPlace = onPlace;
+  }
+
   apply(monitor, message) {
     const command = toCommand(monitor, message);
     if (command) console.log(`[input] ${command}`);
@@ -140,6 +151,12 @@ export class LoggedInput {
 
   place(windowId, x, y, width, height) {
     console.log(`[input] place ${windowId} ${x} ${y} ${width} ${height}`);
+    this.#onPlace(windowId, { x, y, width, height, maximized: false });
+  }
+
+  relocate(windowId, { x, y, width, height, maximized }) {
+    console.log(`[input] relocate ${windowId} ${x} ${y} ${width} ${height} ${maximized ? 1 : 0}`);
+    this.#onPlace(windowId, { x, y, width, height, maximized });
   }
 
   stop() {}

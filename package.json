@@ -5,7 +5,7 @@
   "private": true,
   "description": "View and control this Windows PC's displays from any browser on the LAN",
   "author": "KasaParasol",
-  "license": "Apache-2.0",
+  "license": "(Apache-2.0 AND MS-PL)",
   "type": "module",
   "main": "src/main/index.js",
   "scripts": {
@@ -13,6 +13,8 @@
     "start": "electron .",
     "test": "node --test test/*.test.js",
     "build:native": "pwsh -NoProfile -File scripts/build-native.ps1",
+    "driver:install": "pwsh -NoProfile -File scripts/install-driver.ps1",
+    "driver:uninstall": "pwsh -NoProfile -File scripts/uninstall-driver.ps1",
     "cert": "pwsh -NoProfile -File scripts/generate-cert.ps1",
     "test:e2e": "node test/e2e/run.js",
     "diagnose:encoder": "node scripts/diagnose-encoder.js"

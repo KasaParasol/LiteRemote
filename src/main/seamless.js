@@ -5,7 +5,7 @@
 // each in a browser window of its own.
 //
 // A window, as winwatch reports it (front to back):
-//   { id, pid, kind: 'app' | 'overlay', owner, title, x, y, width, height, minimized }
+//   { id, pid, kind: 'app' | 'overlay', owner, title, x, y, width, height, minimized, maximized }
 // "app" windows are the ones to choose from; dialogs owned by a chosen window come
 // along. "overlay" windows (menus, drop-down lists, tooltips) are drawn inside the
 // browser window of an app window of the same process.
@@ -45,6 +45,9 @@ export function parentOf(overlay, apps) {
   return best ?? candidates[0] ?? null;
 }
 
+/** Whether two rectangles share any area. */
+export const overlaps = (a, b) => overlap(a, b) > 0;
+
 function overlap(a, b) {
   const width = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
   const height = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
@@ -82,3 +85,30 @@ export function describe(windows, capturedList, chosen) {
       captured: capturedIds.has(id),
     }));
 }
+
+/** Whether a rectangle lies entirely within another. */
+export const inside = (a, b) => a.x >= b.x && a.y >= b.y && a.x + a.width <= b.x + b.width && a.y + a.height <= b.y + b.height;
+
+/**
+ * Where to put a window on the client's virtual display `display`, or null if it
+ * is there already. It keeps its place relative to the monitor it is on and its
+ * size, as far as it fits; a maximized window is maximized there.
+ * Returns { x, y, width, height, maximized }.
+ */
+export function relocation(window, monitors, display) {
+  if (window.minimized || inside(window, display)) return null;
+  if (window.maximized) return { ...rect(display), maximized: true };
+  const home = monitors.reduce((best, monitor) => (overlap(monitor, window) > overlap(best, window) ? monitor : best), monitors[0] ?? display);
+  const width = Math.min(window.width, display.width);
+  const height = Math.min(window.height, display.height);
+  const clamp = (value, max) => Math.min(Math.max(0, value), max);
+  return {
+    x: display.x + clamp(window.x - home.x, display.width - width),
+    y: display.y + clamp(window.y - home.y, display.height - height),
+    width,
+    height,
+    maximized: false,
+  };
+}
+
+const rect = ({ x, y, width, height }) => ({ x, y, width, height });

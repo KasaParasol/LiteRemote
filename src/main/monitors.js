@@ -3,13 +3,16 @@
 
 import { desktopCapturer, screen } from 'electron';
 import { EventEmitter } from 'node:events';
+import { virtualConnector } from './virtual-displays.js';
 
 /**
  * The host's own displays. Positions and sizes are in physical pixels on the
  * Windows desktop, which is what Desktop Duplication and SendInput work with.
  * Emits 'change' when a display is added, removed or changes its mode.
  *
- * A monitor: { id, name, x, y, width, height, primary }
+ * A monitor: { id, name, x, y, width, height, primary, virtual }
+ * `virtual` is the connector of a LiteRemote virtual display (see
+ * virtual-displays.js), recognized by the name in its EDID, or null.
  */
 export class Monitors extends EventEmitter {
   constructor() {
@@ -32,6 +35,7 @@ export class Monitors extends EventEmitter {
         name: display.label || `ディスプレイ ${index + 1}`,
         x, y, width, height,
         primary: display.id === primary,
+        virtual: virtualConnector(display.label),
       };
     });
   }

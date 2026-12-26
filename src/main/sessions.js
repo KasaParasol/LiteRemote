@@ -3,18 +3,28 @@
 
 import { EventEmitter } from 'node:events';
 import { createNonce, verify } from './auth.js';
-import { choices, resolve, sameView } from './layout.js';
-import { captured, describe, resized, toDesktop } from './seamless.js';
+import { displayMode, isValidScreen, physicalSize } from './geometry.js';
+import { choices, resolve, sameView, SEAMLESS, VIRTUAL } from './layout.js';
+import { captured, describe, overlaps, relocation, resized, toDesktop } from './seamless.js';
+import { DisplayLeases } from './virtual-displays.js';
 
 const CLIENT_ID = /^[0-9a-f]{32}$/;
 const MAX_PENDING_APPROVALS = 3; // the LAN must not be able to flood the host with dialogs
 const MAX_CLIPBOARD = 1_000_000;
 const WINDOW_ID = /^\d{1,20}$/;
 const MAX_COORDINATE = 32767;
+const DISPLAY_WAIT_MS = 5000; // until a virtual display that Windows has activated is among the monitors
+const RECLAIM_MS = 5000;      // after a (re)connection, how long the client may take to ask for its windows again (PENDING_MS in src/client/seamless.js)
 
 /**
- * One session per client id: the WebSocket, the chosen view (one monitor, all, or
- * single windows in the seamless mode; see layout.js and seamless.js) and the stream.
+ * One session per client id: the WebSocket, the chosen view (one monitor, all, the
+ * client's own virtual display, or single windows in the seamless mode; see
+ * layout.js and seamless.js) and the stream.
+ *
+ * The virtual display has the size of the client's screen. In the seamless mode a
+ * client that may control the host gets one as well: the windows it is shown are
+ * moved onto it, so that their places there are their places on the client's
+ * screen. They go back where they were when they are no longer shown.
  *
  * Every message that needs a (re)start just updates `wanted`; a per-session loop
  * then brings the actual state in line. Switching monitors, reconnecting and
@@ -25,9 +35,14 @@ const MAX_COORDINATE = 32767;
  *   openStream({ client, view, audio, method, chroma, key, onSignal, onEnded, onInput, onWindowEnded }):
  *     Promise<{ signal(message), clipboard(text), close(), addWindow(window), removeWindow(id), updateWindow(window) }>
  *   approve(name, { known }): Promise<null | { control }>
- *   input: { apply(view, message), release(), activate(windowId), place(windowId, x, y, width, height) }
+ *   input: { apply(view, message), release(), activate(windowId), place(windowId, x, y, width, height),
+ *            relocate(windowId, { x, y, width, height, maximized }) }
  *   clipboard: { read(), write(text) } + 'change' (text) event
  *   windows (optional; offers the seamless mode): { list(), foreground, ready, watch(): stop } + 'change' event
+ *   displays (optional; offers virtual displays, see virtual-displays.js):
+ *     { available, reason, probe(), add(identity, mode): Promise<rect>, remove(identity), stop() } + 'lost' event
+ *     If they are not available when wanted, the client is told why ('notice') and gets
+ *     the primary monitor, or the seamless mode without places kept in step.
  */
 export class SessionManager extends EventEmitter {
   #registry;
@@ -37,10 +52,13 @@ export class SessionManager extends EventEmitter {
   #input;
   #clipboard;
   #windows;
+  #leases;
+  #graceMs;
+  #reclaimMs;
   #sessions = new Map();
   #approvals = new Map();
 
-  constructor({ registry, monitors, openStream, approve, input, clipboard, windows = null }) {
+  constructor({ registry, monitors, openStream, approve, input, clipboard, windows = null, displays = null, graceMs = 10_000, reclaimMs = RECLAIM_MS }) {
     super();
     this.#registry = registry;
     this.#monitors = monitors;
@@ -49,7 +67,17 @@ export class SessionManager extends EventEmitter {
     this.#input = input;
     this.#clipboard = clipboard;
     this.#windows = windows;
-    monitors.on('change', () => this.#monitorsChanged());
+    this.#graceMs = graceMs;
+    this.#reclaimMs = reclaimMs;
+    this.#leases = displays ? new DisplayLeases(displays, { restore: (lease) => this.#restoreWindows(lease) }) : null;
+    this.#leases?.on('lost', () => {
+      for (const session of this.#sessions.values()) if (this.#wantsDisplay(session)) this.#restart(session);
+    });
+    monitors.on('change', async () => {
+      // Where the virtual displays are now, in case they are not recognized by name.
+      await this.#leases?.refresh().catch((error) => console.error('[displays]', error.message));
+      this.#monitorsChanged();
+    });
     windows?.on('change', () => {
       for (const session of this.#sessions.values()) this.#syncWindows(session);
     });
@@ -100,10 +128,21 @@ export class SessionManager extends EventEmitter {
         control: client.control,
         connected: Boolean(session?.socket),
         view: session?.stream ? { name: session.view.name, width: session.view.width, height: session.view.height } : null,
+        virtual: Boolean(this.#leases?.get(client.id)),
         method: session?.wanted?.method ?? null,
         audio: session?.stream ? session.wanted.audio : false,
       };
     });
+  }
+
+  /** Whether virtual displays can be used, and if not, why: for the host's window. */
+  displayStatus() {
+    return this.#leases ? { available: this.#leases.available, reason: this.#leases.reason } : null;
+  }
+
+  /** When quitting: puts the windows moved onto virtual displays back and unplugs those displays. */
+  stop() {
+    this.#leases?.stop();
   }
 
   /** Allows or forbids keyboard, mouse and clipboard for a client, immediately. */
@@ -115,6 +154,8 @@ export class SessionManager extends EventEmitter {
       session.controlled = false;
       send(session.socket, { type: 'control', allowed: Boolean(allowed) });
       if (allowed) session.stream?.clipboard(this.#clipboard.read());
+      // Whether the seamless mode moves the windows onto a virtual display depends on it.
+      if (session.wanted?.monitor === SEAMLESS) this.#restart(session);
     }
     this.emit('change');
   }
@@ -125,6 +166,7 @@ export class SessionManager extends EventEmitter {
     this.#registry.remove(id);
     if (session) {
       send(session.socket, { type: 'forgotten' });
+      session.forgotten = true; // its virtual display goes at once
       session.socket?.close();
       this.#detach(session);
       await session.running;
@@ -174,6 +216,9 @@ export class SessionManager extends EventEmitter {
         // Seamless mode: the app windows the client chose, whether new ones are added by themselves,
         // the windows known so far (to tell new ones), and what is being captured.
         chosen: new Set(), auto: false, known: null, captured: new Map(), unwatch: null, windowsSent: null,
+        // The windows already moved onto the virtual display, or found there, and from
+        // when on the windows it does not show any more go back (see RECLAIM_MS).
+        placed: new Set(), restoreFrom: 0,
       };
       this.#sessions.set(client.id, session);
     }
@@ -200,22 +245,111 @@ export class SessionManager extends EventEmitter {
       this.#sendMonitors(session);
       if (session.view?.seamless) {
         // The desktop's rectangle may have changed; the windows stay.
-        session.view = this.#resolve(session.wanted?.monitor) ?? session.view;
+        session.view = this.#resolve(session, session.wanted?.monitor) ?? session.view;
         this.#syncWindows(session);
         continue;
       }
       // Another size or position needs a new capture; a vanished monitor falls back to the primary one.
-      if (session.view && !sameView(this.#resolve(session.wanted?.monitor), session.view)) this.#restart(session);
+      if (session.view && !sameView(this.#resolve(session, session.wanted?.monitor), session.view)) this.#restart(session);
     }
     this.emit('change');
   }
 
-  #resolve(id) {
-    return resolve(this.#monitors.list(), id, { seamless: Boolean(this.#windows) });
+  /** The client's own virtual display among the monitors, once it is plugged in. */
+  #own(client) {
+    const lease = this.#leases?.get(client.id);
+    if (!lease) return null;
+    const list = this.#monitors.list();
+    return list.find((monitor) => monitor.virtual === lease.connector)
+      ?? list.find((monitor) => monitor.virtual == null && ['x', 'y', 'width', 'height'].every((key) => monitor[key] === lease.rect[key]))
+      ?? null;
+  }
+
+  /** The monitors to offer a client: not its own virtual display, which is a choice of its own; those of others by their client's name. */
+  #others(client, own = this.#own(client)) {
+    return this.#monitors.list()
+      .filter((monitor) => monitor.id !== own?.id)
+      .map((monitor) => {
+        if (monitor.virtual == null) return monitor;
+        const owner = this.#registry.list().find((other) => other.serial && other.connector === monitor.virtual);
+        return { ...monitor, name: `仮想ディスプレイ（${owner?.name ?? monitor.virtual}）` };
+      });
+  }
+
+  #resolve(session, id) {
+    const own = this.#own(session.client);
+    return resolve(this.#others(session.client, own), id, { seamless: Boolean(this.#windows), own });
   }
 
   #sendMonitors(session) {
-    send(session.socket, { type: 'monitors', monitors: choices(this.#monitors.list(), { seamless: Boolean(this.#windows) }), current: session.view?.id ?? null });
+    const virtual = this.#leases && session.wanted?.mode ? { ...session.wanted.mode, available: this.#leases.available } : null;
+    send(session.socket, {
+      type: 'monitors',
+      monitors: choices(this.#others(session.client), { seamless: Boolean(this.#windows), virtual }),
+      current: session.view?.id ?? null,
+    });
+  }
+
+  /** Whether the session's view asks for the client's virtual display (which may not be available). */
+  #wantsDisplay(session) {
+    const { wanted, client } = session;
+    if (!this.#leases || !wanted?.mode || !session.socket) return false;
+    return wanted.monitor === VIRTUAL || (wanted.monitor === SEAMLESS && Boolean(this.#windows) && client.control);
+  }
+
+  /** Plugs in the client's virtual display and waits until it is among the monitors. */
+  async #acquireDisplay(session) {
+    const { client, wanted } = session;
+    if (!(await this.#leases.probe())) throw new Error(this.#leases.reason);
+    this.#registry.displayIdentity(client.id, physicalSize(wanted.screen));
+    await this.#leases.acquire(client, wanted.mode);
+    this.emit('change');
+    for (let waited = 0; !this.#own(client); waited += 100) {
+      if (waited >= DISPLAY_WAIT_MS) throw new Error('virtual-display-not-found');
+      if (session.dirty) return;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+
+  /** Puts the windows that the seamless mode moved onto a virtual display back where they were. */
+  #restoreWindows(lease) {
+    for (const [id, original] of lease.moved) {
+      // One that was moved elsewhere on the host meanwhile stays there.
+      const current = this.#windows?.list().find((window) => window.id === id);
+      if (!current || overlaps(current, lease.rect)) this.#input.relocate(id, original);
+    }
+    lease.moved.clear();
+  }
+
+  /**
+   * Seamless mode with a virtual display: moves the windows the client is shown
+   * onto it, once each, and those it is no longer shown back.
+   */
+  #moveWindows(session, list, next) {
+    const lease = this.#leases?.get(session.client.id);
+    const display = session.view.display;
+    if (!lease || !display || !session.client.control) return;
+    const monitors = this.#others(session.client).filter((monitor) => monitor.virtual == null);
+    for (const window of next.values()) {
+      if (window.kind !== 'app' || window.minimized || session.placed.has(window.id)) continue;
+      session.placed.add(window.id);
+      const target = relocation(window, monitors, display);
+      if (!target) continue;
+      if (!lease.moved.has(window.id)) {
+        const { x, y, width, height, maximized } = window;
+        lease.moved.set(window.id, { x, y, width, height, maximized: Boolean(maximized) });
+      }
+      this.#input.relocate(window.id, target);
+    }
+    // Just (re)connected, the client has not asked for its windows again yet: they stay for now.
+    if (Date.now() < session.restoreFrom) return;
+    for (const [id, original] of lease.moved) {
+      if (next.has(id)) continue;
+      lease.moved.delete(id);
+      session.placed.delete(id);
+      const current = list.find((window) => window.id === id);
+      if (current && overlaps(current, display)) this.#input.relocate(id, original);
+    }
   }
 
   /** The client opens or closes a window, or asks for a window's picture to be sent again. */
@@ -260,11 +394,14 @@ export class SessionManager extends EventEmitter {
       else if (resized(previous, window)) session.stream.updateWindow(window);
     }
     session.captured = next;
+    this.#moveWindows(session, list, next);
 
-    const { x, y, width, height } = session.view;
+    // With a virtual display, the client's screen is that display, and places are kept in step.
+    const { x, y, width, height } = session.view.display ?? session.view;
     const text = JSON.stringify({
       type: 'windows',
       desktop: { x, y, width, height },
+      sync: Boolean(session.view.display),
       foreground: this.#windows.foreground,
       auto: session.auto,
       windows: describe(list, [...next.values()], session.chosen),
@@ -336,17 +473,33 @@ export class SessionManager extends EventEmitter {
       session.captured = new Map();
       session.known = null;
       session.windowsSent = null;
+      session.placed = new Set();
       if (session.controlled) this.#input.release(); // nothing may stay pressed
       session.controlled = false;
       const { wanted, socket, client } = session;
       if (!wanted || !socket) {
+        // A reload or a short drop keeps the virtual display, so that windows do not jump around.
+        this.#leases?.release(client, session.forgotten ? 0 : this.#graceMs);
         if (!session.socket && this.#sessions.get(session.id) === session) this.#sessions.delete(session.id);
         continue;
       }
 
       try {
         send(socket, { type: 'status', state: 'starting' });
-        session.view = this.#resolve(wanted.monitor);
+        if (!this.#wantsDisplay(session)) {
+          await this.#leases?.release(client);
+        } else {
+          const problem = await this.#acquireDisplay(session).then(() => null, (error) => error);
+          if (problem) {
+            // Not fatal: the primary monitor instead, or the seamless mode without keeping places in step.
+            console.error(`[${client.name}] no virtual display:`, problem.message);
+            await this.#leases.release(client).catch(() => {});
+            send(socket, { type: 'notice', reason: problem.message, feature: wanted.monitor === SEAMLESS ? 'seamless' : 'virtual' });
+            this.emit('change');
+          }
+        }
+        if (session.dirty) continue;
+        session.view = this.#resolve(session, wanted.monitor);
         if (!session.view) throw new Error('no-monitor');
         if (session.view.seamless) session.unwatch = this.#windows.watch();
         this.#sendMonitors(session);
@@ -383,6 +536,10 @@ export class SessionManager extends EventEmitter {
         }
         session.stream = stream;
         if (client.control) stream.clipboard(this.#clipboard.read());
+        if (session.view.display) {
+          session.restoreFrom = Date.now() + this.#reclaimMs;
+          setTimeout(() => session.epoch === epoch && this.#syncWindows(session), this.#reclaimMs + 50);
+        }
         this.#syncWindows(session);
         this.emit('change');
       } catch (error) {
@@ -396,13 +553,19 @@ export class SessionManager extends EventEmitter {
   }
 }
 
-/** What the client asks for: which monitor, as video or as changed rectangles, and with sound or not. */
-function wanted({ monitor, method, chroma, audio }) {
+/**
+ * What the client asks for: which monitor, as video or as changed rectangles, and
+ * with sound or not. Its screen gives the mode of a virtual display for it.
+ */
+function wanted({ monitor, method, chroma, audio, screen }) {
+  const valid = isValidScreen(screen);
   return {
     monitor: typeof monitor === 'string' ? monitor : null,
     method: method === 'video' ? 'video' : 'tiles',
     chroma: [420, 422, 444].includes(chroma) ? chroma : 444,
     audio: audio === true,
+    screen: valid ? { width: screen.width, height: screen.height, cssWidth: screen.cssWidth, cssHeight: screen.cssHeight } : null,
+    mode: valid ? displayMode(screen) : null,
   };
 }
 

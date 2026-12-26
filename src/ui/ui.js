@@ -16,7 +16,18 @@ const METHODS = {
 const LIMITS = { bandwidth: '・回線が上限', cpu: '・PC の処理能力が上限' };
 const statsLines = new Map(); // client id -> element
 
-function render({ urls, clients, settings, certificate }) {
+const DISPLAY_PROBLEMS = {
+  'driver-not-installed': 'ドライバーがインストールされていません。管理者の PowerShell で npm run driver:install を実行すると使えるようになります（再起動は不要）',
+  'displayctl-not-built': 'displayctl.exe がありません。npm run build:native の後、起動し直してください',
+  'no-interactive-session': 'このアプリがデスクトップ上で動いていません',
+};
+
+function render({ urls, clients, settings, certificate, displays }) {
+  $('displays').hidden = !displays || displays.available;
+  if (displays && !displays.available) {
+    $('displays').textContent = `仮想ディスプレイ（端末の画面サイズのディスプレイの追加・シームレスモードの位置合わせ）は使えません: ${DISPLAY_PROBLEMS[displays.reason] ?? displays.reason}。端末で選ぶと、その旨が表示されます。`;
+  }
+
   for (const [name, value] of Object.entries(settings)) document.querySelector(`#settings [name=${name}]`).value = value;
 
   $('urls').replaceChildren(...urls.map(({ url, qr }) => element('div', { className: 'url' }, element('img', { src: qr, alt: '' }), url)));
@@ -28,11 +39,12 @@ function render({ urls, clients, settings, certificate }) {
   $('clients').replaceChildren(...clients.map((client) => {
     const status = !client.connected ? '未接続'
       : client.view ? `接続中・${client.view.name} (${client.view.width}×${client.view.height})${client.audio ? '・音声あり' : ''}` : '準備中';
+    const virtual = client.virtual ? '・仮想ディスプレイあり' : '';
     const stats = element('small');
     if (client.connected) statsLines.set(client.id, stats);
     const control = element('input', { type: 'checkbox', checked: client.control, onchange: ({ target }) => host.setControl(client.id, target.checked) });
     return element('li', {},
-      element('div', { className: 'about' }, client.name, element('small', { textContent: status }), stats),
+      element('div', { className: 'about' }, client.name, element('small', { textContent: status + virtual }), stats),
       element('label', {}, control, ' 操作を許可'),
       element('button', { textContent: '登録を解除', onclick: () => host.forget(client.id) }));
   }));

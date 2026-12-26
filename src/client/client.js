@@ -23,6 +23,30 @@ const ERRORS = {
   'too-many-clients': '登録できる端末の上限に達しています',
 };
 
+// Why the host could not add a virtual display (see the 'notice' message).
+const DISPLAY_PROBLEMS = {
+  'driver-not-installed': 'ホスト PC に仮想ディスプレイのドライバーがインストールされていません。ホスト PC の管理者の PowerShell で npm run driver:install を実行してください（LiteRemote の再起動は不要です）。',
+  'displayctl-not-built': 'ホスト PC で仮想ディスプレイの補助プログラムがビルドされていません。ホスト PC で npm run build:native を実行し、LiteRemote を起動し直してください。',
+  'no-interactive-session': 'ホスト PC の LiteRemote がデスクトップ上で動いていないため、仮想ディスプレイを追加できません。',
+  'virtual-display-not-found': '追加した仮想ディスプレイを Windows が表示しませんでした。',
+};
+const displayProblem = (reason) => DISPLAY_PROBLEMS[reason] ?? `仮想ディスプレイを追加できませんでした（${reason}）。`;
+
+/** A message from the host that does not end the connection; it stays until closed or the next change of options. */
+let noticeTimer;
+function showNotice(text) {
+  $('notice-text').textContent = text;
+  $('notice').hidden = false;
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(hideNotices, 20_000);
+}
+function hideNotices() {
+  clearTimeout(noticeTimer);
+  $('notice').hidden = true;
+  $('windows-notice').hidden = true;
+}
+$('notice-close').onclick = hideNotices;
+
 // The host ties the approval to this id and to the key it hands out, so both
 // have to survive reloads. (crypto.randomUUID is unavailable on plain http.)
 function clientId() {
@@ -154,19 +178,40 @@ function send(message) {
   if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
 }
 
+/**
+ * This device's screen, for a virtual display of the same size on the host (and
+ * the seamless mode, whose windows are placed on it as on this screen).
+ */
+function measureScreen() {
+  let { width, height } = screen;
+  // iPhone and iPad report the portrait size whatever the orientation.
+  const landscape = matchMedia('(orientation: landscape)').matches;
+  if (landscape ? width < height : width > height) [width, height] = [height, width];
+  return { width: Math.round(width * devicePixelRatio), height: Math.round(height * devicePixelRatio), cssWidth: width, cssHeight: height };
+}
+
 function options() {
   return {
     monitor: localStorage.getItem('monitor') || undefined,
     audio: $('audio').checked,
     method: $('method').value,
     chroma: Number($('chroma').value),
+    screen: measureScreen(),
   };
 }
+
+// A rotated phone, or a window moved to another screen: the host's virtual display follows.
+let resizeTimer;
+addEventListener('resize', () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => sendHello(), 500);
+});
 
 function sendHello({ force = false } = {}) {
   const state = JSON.stringify(options());
   if (!active || !nonce || (state === sentHello && !force)) return;
   sentHello = state;
+  hideNotices(); // any notice was about the options before
   const key = localStorage.getItem('key');
   send({ type: 'hello', clientId: clientId(), proof: key ? hmacSha256(key, nonce) : undefined, ...options(), userAgent: navigator.userAgent });
 }
@@ -193,6 +238,15 @@ async function onMessage(message) {
       break;
     case 'windows':
       if (options().monitor === SEAMLESS && Array.isArray(message.windows)) seamless.update(message);
+      break;
+    case 'notice':
+      if (message.feature === 'seamless') {
+        // Shown in the list of windows, for as long as the seamless mode lasts.
+        $('windows-notice').textContent = `PC とウィンドウの位置を合わせるには、PC に仮想ディスプレイを追加する必要があります。${displayProblem(message.reason)}今は位置を PC と別々にして表示します。`;
+        $('windows-notice').hidden = false;
+      } else {
+        showNotice(`この端末用の仮想ディスプレイは使えません。${displayProblem(message.reason)}代わりにメインのディスプレイを表示しています。`);
+      }
       break;
     case 'control':
       control = message.allowed === true;

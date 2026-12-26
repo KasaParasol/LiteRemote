@@ -93,10 +93,13 @@
     <h2 id="windows-title">[実験段階] ホスト PC のウィンドウ</h2>
     <p class="note">開いたウィンドウは、この端末のブラウザの別ウィンドウに表示されます。そのウィンドウを閉じても、PC のウィンドウは閉じません。</p>
     <label><input id="windows-auto" type="checkbox"> PC で新しく開いたウィンドウを自動で表示する</label>
+    <p id="windows-notice" class="warning" hidden></p>
     <p id="windows-blocked" class="warning" hidden>ブラウザがポップアップをブロックしました。「開く」を押すか、アドレスバーからこのサイトのポップアップを常に許可してください。</p>
     <ul id="windows-list"></ul>
     <p id="windows-empty" class="note">ウィンドウがありません</p>
   </div>
+
+  <div id="notice" role="alert" hidden><span id="notice-text"></span><button id="notice-close" type="button" aria-label="閉じる">×</button></div>
 
   <div id="panel">
     <button id="start">タップして接続</button>

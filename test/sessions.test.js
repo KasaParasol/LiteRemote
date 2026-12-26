@@ -35,7 +35,7 @@ class FakeSocket extends EventEmitter {
   }
 }
 
-function setup(t, { approve = async () => ({ control: true }), openFails = () => false, windowList = null } = {}) {
+function setup(t, { approve = async () => ({ control: true }), openFails = () => false, windowList = null, virtual = false, unnamed = false, addFails = false, installed = true, graceMs = 10_000, reclaimMs = 0 } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'rd-'));
   t.after(() => fs.rmSync(directory, { recursive: true }));
   const monitorList = MONITORS.map((monitor) => ({ ...monitor }));
@@ -46,7 +46,40 @@ function setup(t, { approve = async () => ({ control: true }), openFails = () =>
     release: () => injected.push(['release']),
     activate: (id) => injected.push(['activate', id]),
     place: (...place) => injected.push(['place', ...place]),
+    relocate: (id, { x, y, width, height, maximized }) => injected.push(['relocate', id, x, y, width, height, maximized]),
   };
+  // The virtual display driver: a display appears right of the others, named as native/driver/Edid.h does.
+  // `installed: false`: the driver is missing until `displays.install()`.
+  const displays = virtual && Object.assign(new EventEmitter(), {
+    available: installed, reason: installed ? null : 'driver-not-installed', log: [],
+    async probe() {
+      displays.log.push(['probe']);
+      return displays.available;
+    },
+    install() {
+      Object.assign(displays, { available: true, reason: null });
+    },
+    async add(identity, { width, height }) {
+      displays.log.push(['add', identity.connector, width, height]);
+      if (addFails) throw new Error('Windows keeps mirroring the virtual monitor');
+      const x = Math.max(...monitorList.map((m) => m.x + m.width));
+      // `unnamed`: as if the display's label did not come through; it is then found by its rectangle.
+      monitorList.push({ id: `v${identity.connector}`, name: 'LiteRemote 00', x, y: 0, width, height, primary: false, virtual: unnamed ? null : identity.connector, serial: identity.serial });
+      setTimeout(() => monitors.emit('change'), 1);
+      return { x, y: 0, width, height };
+    },
+    async remove(identity) {
+      displays.log.push(['remove', identity.connector]);
+      const index = monitorList.findIndex((m) => m.serial === identity.serial);
+      if (index >= 0) monitorList.splice(index, 1);
+      monitors.emit('change');
+    },
+    async locate(identity) {
+      const monitor = monitorList.find((m) => m.serial === identity.serial);
+      return monitor ? { x: monitor.x, y: monitor.y, width: monitor.width, height: monitor.height } : null;
+    },
+    stop() {},
+  });
   const windows = windowList && Object.assign(new EventEmitter(), {
     foreground: null, ready: true, watching: 0,
     list: () => windowList.map((window) => ({ ...window })),
@@ -60,7 +93,7 @@ function setup(t, { approve = async () => ({ control: true }), openFails = () =>
   const approvals = [];
   const registry = new ClientRegistry(path.join(directory, 'clients.json'));
   const manager = new SessionManager({
-    registry, monitors, input, clipboard, windows,
+    registry, monitors, input, clipboard, windows, displays, graceMs, reclaimMs,
     approve: (name, info) => (approvals.push(info), approve(name, info)),
     openStream: async (options) => {
       if (openFails()) throw new Error('boom');
@@ -80,7 +113,7 @@ function setup(t, { approve = async () => ({ control: true }), openFails = () =>
     manager.attach(socket, '::ffff:10.0.0.2');
     return socket;
   };
-  return { monitors, monitorList, windows, input, injected, clipboard, streams, approvals, registry, manager, connect };
+  return { monitors, monitorList, windows, displays, input, injected, clipboard, streams, approvals, registry, manager, connect };
 }
 const types = (socket) => socket.sent.map(({ type, state }) => state ?? type);
 const open = (streams) => streams.filter((stream) => stream.open);
@@ -369,4 +402,226 @@ test('a lost picture is captured anew, and leaving the mode stops watching', asy
   await sleep(10);
   assert.equal(windows.watching, 0);
   assert.equal(stream.open, false);
+});
+
+// ------------------------------------------------------------ virtual displays
+
+const SCREEN = { width: 2560, height: 1600, cssWidth: 1280, cssHeight: 800 };
+
+test('a client may add a virtual display of its screen\'s size, which is unplugged a while after it leaves', async (t) => {
+  const { connect, streams, displays, registry } = setup(t, { virtual: true, graceMs: 30 });
+  const socket = connect();
+  socket.hello({ screen: SCREEN });
+  await sleep(10);
+  const offered = socket.sent.findLast(({ type }) => type === 'monitors').monitors;
+  assert.deepEqual(offered.map(({ id }) => id), ['all', 'm1', 'm2', 'virtual']);
+  assert.deepEqual([offered[3].width, offered[3].height], [2560, 1600]);
+  assert.deepEqual(displays.log, [], 'nothing is plugged in before it is chosen');
+
+  socket.hello({ screen: SCREEN, monitor: 'virtual' });
+  await sleep(20);
+  assert.deepEqual(displays.log, [['add', 0, 2560, 1600]]);
+  const view = open(streams)[0].view;
+  assert.deepEqual([view.id, view.x, view.width, view.height, view.parts[0].id], ['virtual', 3000, 2560, 1600, 'v0']);
+  assert.deepEqual([registry.get(ID).widthMm, registry.get(ID).heightMm], [339, 212]);
+  const current = socket.sent.findLast(({ type }) => type === 'monitors');
+  assert.equal(current.current, 'virtual');
+  assert.ok(!current.monitors.some(({ id }) => id === 'v0'), 'its own display is not offered twice');
+
+  socket.close();
+  await sleep(10);
+  assert.equal(displays.log.length, 1, 'kept for a moment');
+  await sleep(40);
+  assert.deepEqual(displays.log.at(-1), ['remove', 0]);
+});
+
+test('reconnecting in time keeps the virtual display; choosing another monitor unplugs it at once', async (t) => {
+  const { connect, streams, displays, registry } = setup(t, { virtual: true, graceMs: 50 });
+  const first = connect();
+  first.hello({ screen: SCREEN, monitor: 'virtual' });
+  await sleep(20);
+  first.close();
+  await sleep(10);
+  const second = connect();
+  second.hello({ screen: SCREEN, monitor: 'virtual' }, registry.get(ID).key);
+  await sleep(80);
+  assert.deepEqual(displays.log, [['add', 0, 2560, 1600]]);
+  assert.equal(open(streams)[0].view.id, 'virtual');
+
+  second.hello({ screen: SCREEN, monitor: 'm1' });
+  await sleep(20);
+  assert.deepEqual(displays.log, [['add', 0, 2560, 1600], ['remove', 0]]);
+  assert.equal(open(streams)[0].view.id, 'm1');
+});
+
+test('another client sees a virtual display under its owner\'s name', async (t) => {
+  const { connect, monitorList, registry, manager } = setup(t, { virtual: true });
+  const socket = connect();
+  socket.hello({ screen: SCREEN });
+  await sleep(10);
+  registry.displayIdentity(ID, { widthMm: 1, heightMm: 1 });
+  monitorList.push({ id: 'v0', name: 'LiteRemote 00', x: 3000, y: 0, width: 800, height: 600, primary: false, virtual: 0 });
+  manager.setControl(ID, true); // anything that makes the list go out again would do
+  socket.hello({ screen: SCREEN, monitor: 'm2' });
+  await sleep(10);
+  const offered = socket.sent.findLast(({ type }) => type === 'monitors').monitors;
+  assert.equal(offered.find(({ id }) => id === 'v0').name, '仮想ディスプレイ（Browser (10.0.0.2)）');
+});
+
+async function seamlessVirtual(t, options = {}) {
+  const windowList = [editor, browser].map((window) => ({ ...window, maximized: window === browser }));
+  const context = setup(t, { virtual: true, graceMs: 30, ...options, windowList });
+  const socket = context.connect();
+  socket.hello({ monitor: 'windows', screen: SCREEN });
+  await sleep(20);
+  return { ...context, windowList, socket, stream: open(context.streams)[0] };
+}
+
+test('in the seamless mode the windows shown are moved onto a virtual display of the client\'s size, and back', async (t) => {
+  const { socket, stream, displays, injected, windows, windowList } = await seamlessVirtual(t);
+  assert.deepEqual(displays.log, [['add', 0, 2560, 1600]]);
+  assert.deepEqual(stream.view.display, { x: 3000, y: 0, width: 2560, height: 1600 });
+  assert.deepEqual([lastWindows(socket).desktop, lastWindows(socket).sync], [{ x: 3000, y: 0, width: 2560, height: 1600 }, true]);
+
+  socket.receive({ type: 'share', id: '11', on: true });
+  socket.receive({ type: 'share', id: '22', on: true });
+  assert.deepEqual(injected.filter(([type]) => type === 'relocate'), [
+    ['relocate', '11', 3100, 100, 800, 600, false],   // same place relative to its monitor
+    ['relocate', '22', 3000, 0, 2560, 1600, true],    // maximized there
+  ]);
+  // The host reports the new places; nothing is moved again.
+  Object.assign(windowList[0], { x: 3100, y: 100 });
+  Object.assign(windowList[1], { x: 3000, y: 0, width: 2560, height: 1560 });
+  windows.emit('change');
+  assert.equal(injected.filter(([type]) => type === 'relocate').length, 2);
+
+  // No longer shown: back where it was.
+  socket.receive({ type: 'share', id: '11', on: false });
+  assert.deepEqual(injected.at(-1), ['relocate', '11', 100, 100, 800, 600, false]);
+
+  // Leaving: the rest goes back too, and the display is unplugged.
+  socket.close();
+  await sleep(50);
+  assert.deepEqual(injected.findLast(([type]) => type === 'relocate'), ['relocate', '22', 0, 0, 1920, 1040, true]);
+  assert.deepEqual(displays.log.at(-1), ['remove', 0]);
+});
+
+test('positions sent by the client in the synchronized seamless mode go to the host as they are', async (t) => {
+  const { socket, stream, injected } = await seamlessVirtual(t);
+  socket.receive({ type: 'share', id: '11', on: true });
+  stream.onInput(JSON.stringify(['place', '11', 3200, 300, 800, 600]));
+  assert.deepEqual(injected.at(-1), ['place', '11', 3200, 300, 800, 600]);
+});
+
+test('a view-only client gets no virtual display in the seamless mode, until it may control', async (t) => {
+  const { socket, displays, injected, manager } = await seamlessVirtual(t, { approve: async () => ({ control: false }) });
+  socket.receive({ type: 'share', id: '11', on: true });
+  assert.deepEqual(displays.log, []);
+  assert.equal(lastWindows(socket).sync, false);
+  assert.ok(!injected.some(([type]) => type === 'relocate'));
+  manager.setControl(ID, true);
+  await sleep(20);
+  assert.deepEqual(displays.log, [['add', 0, 2560, 1600]]);
+  assert.equal(lastWindows(socket).sync, true);
+});
+
+test('without a valid screen size or without the driver, there is no virtual display to choose', async (t) => {
+  const { connect, displays } = setup(t, { virtual: true });
+  const socket = connect();
+  socket.hello({ monitor: 'virtual' });
+  await sleep(10);
+  assert.deepEqual(displays.log, []);
+  assert.ok(!socket.sent.findLast(({ type }) => type === 'monitors').monitors.some(({ id }) => id === 'virtual'));
+  const plain = setup(t).connect();
+  plain.hello({ screen: SCREEN, monitor: 'virtual' });
+  await sleep(10);
+  assert.deepEqual(plain.sent.findLast(({ type }) => type === 'monitors').current, 'm1');
+});
+
+test('a virtual display not recognized by its name is found by where the driver says it is, also after it moved', async (t) => {
+  const { connect, streams, monitorList, monitors } = setup(t, { virtual: true, unnamed: true });
+  const socket = connect();
+  socket.hello({ screen: SCREEN, monitor: 'virtual' });
+  await sleep(20);
+  assert.deepEqual([open(streams)[0].view.id, open(streams)[0].view.x], ['virtual', 3000]);
+  // The user puts it left of the others.
+  Object.assign(monitorList.find(({ id }) => id === 'v0'), { x: -2560 });
+  monitors.emit('change');
+  await sleep(20);
+  assert.deepEqual([open(streams)[0].view.id, open(streams)[0].view.x], ['virtual', -2560]);
+  assert.equal(streams.length, 2, 'captured anew at its new place');
+});
+
+test('after reconnecting in time, the windows stay on the virtual display while the client asks for them again', async (t) => {
+  const { socket, injected, connect, registry, streams, displays, windows, windowList } = await seamlessVirtual(t, { graceMs: 200, reclaimMs: 60 });
+  socket.receive({ type: 'share', id: '11', on: true });
+  windowList[0].x = 3100; // where it was moved
+  windows.emit('change');
+  socket.close();
+  await sleep(20);
+  const again = connect();
+  again.hello({ monitor: 'windows', screen: SCREEN }, registry.get(ID).key);
+  await sleep(20);
+  assert.equal(open(streams).length, 1);
+  assert.ok(!injected.some(([type, id, x]) => type === 'relocate' && id === '11' && x === 100), 'not moved back at once');
+  again.receive({ type: 'share', id: '11', on: true }); // the client's window is still open
+  await sleep(80);
+  assert.ok(!injected.some(([type, id, x]) => type === 'relocate' && id === '11' && x === 100), 'claimed again in time');
+  assert.deepEqual(displays.log, [['add', 0, 2560, 1600]]);
+});
+
+test('a window the client does not ask for again goes back once the time is up', async (t) => {
+  const { socket, injected, connect, registry, windows, windowList } = await seamlessVirtual(t, { graceMs: 200, reclaimMs: 60 });
+  socket.receive({ type: 'share', id: '11', on: true });
+  windowList[0].x = 3100; // where it was moved
+  windows.emit('change');
+  socket.close();
+  await sleep(20);
+  connect().hello({ monitor: 'windows', screen: SCREEN }, registry.get(ID).key);
+  await sleep(150);
+  assert.deepEqual(injected.findLast(([type]) => type === 'relocate'), ['relocate', '11', 100, 100, 800, 600, false]);
+});
+
+test('if the virtual display fails, the seamless mode goes on without keeping places in step', async (t) => {
+  const { socket, stream, injected } = await seamlessVirtual(t, { addFails: true });
+  assert.ok(stream, 'the stream started anyway');
+  assert.equal(lastWindows(socket).sync, false);
+  socket.receive({ type: 'share', id: '11', on: true });
+  assert.ok(!injected.some(([type]) => type === 'relocate'));
+  assert.ok(!socket.sent.some(({ type }) => type === 'error'));
+});
+
+test('without the driver the virtual display is offered all the same, and choosing it tells why it cannot be had', async (t) => {
+  const { connect, streams, displays } = setup(t, { virtual: true, installed: false });
+  const socket = connect();
+  socket.hello({ screen: SCREEN });
+  await sleep(10);
+  const offered = socket.sent.findLast(({ type }) => type === 'monitors').monitors.find(({ id }) => id === 'virtual');
+  assert.equal(offered.name, 'この端末用の仮想ディスプレイを追加（要ドライバー）');
+
+  socket.hello({ screen: SCREEN, monitor: 'virtual' });
+  await sleep(20);
+  assert.deepEqual(socket.sent.findLast(({ type }) => type === 'notice'), { type: 'notice', reason: 'driver-not-installed', feature: 'virtual' });
+  assert.ok(!socket.sent.some(({ type }) => type === 'error'), 'the connection goes on');
+  assert.equal(open(streams)[0].view.id, 'm1', 'with the primary monitor');
+  assert.deepEqual(displays.log, [['probe']], 'the driver was asked again');
+
+  // Installed meanwhile: choosing it again works, without restarting the host.
+  displays.install();
+  socket.hello({ screen: SCREEN, monitor: 'virtual', audio: true });
+  await sleep(20);
+  assert.equal(open(streams)[0].view.id, 'virtual');
+  assert.equal(socket.sent.findLast(({ type }) => type === 'monitors').monitors.find(({ id }) => id === 'virtual').name, 'この端末用の仮想ディスプレイを追加');
+});
+
+test('without the driver the seamless mode tells why places are not kept in step, and goes on', async (t) => {
+  const { socket, stream } = await seamlessVirtual(t, { installed: false });
+  assert.ok(stream);
+  assert.deepEqual(socket.sent.findLast(({ type }) => type === 'notice'), { type: 'notice', reason: 'driver-not-installed', feature: 'seamless' });
+  assert.equal(lastWindows(socket).sync, false);
+});
+
+test('a view-only client is not told about the driver in the seamless mode: it would not get a virtual display anyway', async (t) => {
+  const { socket } = await seamlessVirtual(t, { installed: false, approve: async () => ({ control: false }) });
+  assert.ok(!socket.sent.some(({ type }) => type === 'notice'));
 });

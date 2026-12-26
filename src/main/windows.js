@@ -106,15 +106,16 @@ export function parseSnapshot(line) {
       width: Math.max(0, integer(w.width)),
       height: Math.max(0, integer(w.height)),
       minimized: w.minimized === true,
+      maximized: w.maximized === true,
     }));
   return { foreground: ID.test(data.foreground) ? data.foreground : null, windows };
 }
 
 const MOCK_WINDOWS = [
-  { id: '1001', pid: 1, kind: 'app', owner: null, title: 'テスト ウィンドウ 1', x: 120, y: 80, width: 900, height: 640, minimized: false },
-  { id: '1002', pid: 2, kind: 'app', owner: null, title: 'テスト ウィンドウ 2', x: 700, y: 360, width: 640, height: 480, minimized: false },
+  { id: '1001', pid: 1, kind: 'app', owner: null, title: 'テスト ウィンドウ 1', x: 120, y: 80, width: 900, height: 640, minimized: false, maximized: false },
+  { id: '1002', pid: 2, kind: 'app', owner: null, title: 'テスト ウィンドウ 2', x: 700, y: 360, width: 640, height: 480, minimized: false, maximized: false },
 ];
-const MOCK_POPUP = { id: '1003', pid: 3, kind: 'app', owner: null, title: '時々出るウィンドウ', x: 1300, y: 200, width: 400, height: 420, minimized: false };
+const MOCK_POPUP = { id: '1003', pid: 3, kind: 'app', owner: null, title: '時々出るウィンドウ', x: 1300, y: 200, width: 400, height: 420, minimized: false, maximized: false };
 
 /**
  * Development stand-in (--mock-display): two fixed windows and one that comes and
@@ -126,6 +127,7 @@ export class MockWindows extends EventEmitter {
   #timer = null;
   #users = 0;
   #popup = false;
+  #frames = new Map(); // id -> where place/relocate put it
   foreground = MOCK_WINDOWS[0].id;
   ready = true;
 
@@ -135,7 +137,14 @@ export class MockWindows extends EventEmitter {
   }
 
   list() {
-    return [...MOCK_WINDOWS, ...(this.#popup ? [MOCK_POPUP] : [])].map((window) => ({ ...window }));
+    return [...MOCK_WINDOWS, ...(this.#popup ? [MOCK_POPUP] : [])].map((window) => ({ ...window, ...this.#frames.get(window.id) }));
+  }
+
+  /** What inputctl's place and relocate do to a real window. */
+  place(id, { x, y, width, height, maximized }) {
+    if (!this.list().some((window) => window.id === id)) return;
+    this.#frames.set(id, { x, y, width, height, maximized: Boolean(maximized) });
+    setTimeout(() => this.emit('change'), 50); // winwatch reports a moment later
   }
 
   watch() {

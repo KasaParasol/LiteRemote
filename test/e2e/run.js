@@ -23,7 +23,7 @@ function run(name) {
 }
 
 // One after the other: software encoding in one would starve the frame rate of the other.
-const results = [await run('video'), await run('tiles'), await run('seamless')];
+const results = [await run('video'), await run('tiles'), await run('seamless'), await run('no-driver')];
 const passed = results.every(Boolean);
 console.log(passed ? 'E2E OK' : 'E2E FAILED');
 process.exit(passed ? 0 : 1);

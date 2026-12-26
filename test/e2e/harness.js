@@ -10,7 +10,7 @@ import electron from 'electron';
 
 const root = path.resolve(import.meta.dirname, '../..');
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'lr-e2e-'));
-const PORT = 18080 + ({ 'tiles.js': 10, 'seamless.js': 20 }[path.basename(process.argv[1])] ?? 0); // each scenario on its own port
+const PORT = 18080 + ({ 'tiles.js': 10, 'seamless.js': 20, 'no-driver.js': 30 }[path.basename(process.argv[1])] ?? 0); // each scenario on its own port
 const CHROME = ['C:/Program Files/Google/Chrome/Application/chrome.exe', 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'].find(fs.existsSync);
 const children = [];
 
@@ -100,9 +100,9 @@ export const inputLog = (host) => host.log.split(/\r?\n/).filter((line) => line.
 /**
  * Starts the host, runs the scenario and cleans up. Sets the exit code.
  * With `https`, the host gets a fresh self-signed certificate (Chrome is then
- * started with --ignore-certificate-errors by the scenario).
+ * started with --ignore-certificate-errors by the scenario). `hostArgs` go to the host as well.
  */
-export async function runScenario(scenario, { https = false } = {}) {
+export async function runScenario(scenario, { https = false, hostArgs = [] } = {}) {
   let host;
   try {
     let tls = ['--http'];
@@ -111,7 +111,7 @@ export async function runScenario(scenario, { https = false } = {}) {
       execFileSync('pwsh', ['-NoProfile', '-File', path.join(root, 'scripts', 'generate-cert.ps1'), '-OutDir', certs]);
       tls = [`--cert-dir=${certs}`];
     }
-    host = launch(electron, ['.', `--port=${PORT}`, '--host=127.0.0.1', `--remote-debugging-port=${PORT + 1}`, '--auto-approve', `--data-dir=${path.join(work, 'host')}`, '--mock-display', ...tls]);
+    host = launch(electron, ['.', `--port=${PORT}`, '--host=127.0.0.1', `--remote-debugging-port=${PORT + 1}`, '--auto-approve', `--data-dir=${path.join(work, 'host')}`, '--mock-display', ...tls, ...hostArgs]);
     await until('host listening', () => host.log.includes(`listening on ${https ? 'https' : 'http'} port`));
     const ui = await attach('host window', PORT + 1, (page) => page.url.includes('/src/ui/'));
     await scenario({ host, ui, url: `${https ? 'https' : 'http'}://127.0.0.1:${PORT}/`, dataDirectory: path.join(work, 'host') });

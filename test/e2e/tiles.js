@@ -195,6 +195,17 @@ await runScenario(async ({ host, url, ui, dataDirectory }) => {
   await choose(client, 'method', 'tiles');
   await drawn('1200x1600');
 
+  // A virtual display of this screen's size (1000×600 CSS pixels at 2× here), shown like a monitor.
+  const screen = await client.evaluate('[screen.width * devicePixelRatio, screen.height * devicePixelRatio]');
+  assert.ok([...(await client.evaluate(`[...document.getElementById('monitor-switch').options].map((o) => o.value)`))].includes('virtual'));
+  await choose(client, 'monitor-switch', 'virtual');
+  await until('virtual display added', () => host.log.includes(`[displays] add 0 ${screen[0]}x${screen[1]}`));
+  await drawn(`${screen[0]}x${screen[1]}`);
+  await until('host shows the virtual display', async () => /仮想ディスプレイ（この端末）.*仮想ディスプレイあり/.test(await clientLine()));
+  await choose(client, 'monitor-switch', 'mock-2');
+  await drawn('1200x1600');
+  await until('virtual display removed', () => host.log.includes('[displays] remove 0'));
+
   // Coming back later: the key proves the client, so there is no new approval.
   const approvals = () => host.log.split('\n').filter((line) => line.startsWith('approved ')).length;
   assert.equal(approvals(), 1);

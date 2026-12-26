@@ -8,7 +8,7 @@
 //
 // stdout: one JSON line whenever something changed, front to back:
 //   {"foreground":"<id>","windows":[{"id":"<hwnd>","pid":1,"kind":"app","owner":"<id>",
-//     "title":"...","x":0,"y":0,"width":800,"height":600,"minimized":false}, ...]}
+//     "title":"...","x":0,"y":0,"width":800,"height":600,"minimized":false,"maximized":false}, ...]}
 //
 // Positions are the visible frame (without the invisible resize borders) in
 // physical pixels on the desktop, as tilecast --window captures it.
@@ -119,7 +119,8 @@ static BOOL CALLBACK AddWindow(HWND window, LPARAM context)
     AppendJson(out, title);
     out += ",\"x\":" + std::to_string(frame.left) + ",\"y\":" + std::to_string(frame.top) +
            ",\"width\":" + std::to_string(frame.right - frame.left) + ",\"height\":" + std::to_string(frame.bottom - frame.top) +
-           ",\"minimized\":" + (minimized ? "true" : "false") + "}";
+           ",\"minimized\":" + (minimized ? "true" : "false") +
+           ",\"maximized\":" + (!minimized && IsZoomed(window) ? "true" : "false") + "}";
     return TRUE;
 }
 

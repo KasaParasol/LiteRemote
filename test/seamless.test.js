@@ -86,7 +86,7 @@ test('winwatch output is checked before use', () => {
   const line = JSON.stringify({
     foreground: '42',
     windows: [
-      { id: '42', pid: 7, kind: 'app', owner: '', title: 'メモ帳', x: -5, y: 10, width: 800, height: 600, minimized: false },
+      { id: '42', pid: 7, kind: 'app', owner: '', title: 'メモ帳', x: -5, y: 10, width: 800, height: 600, minimized: false, maximized: true },
       { id: '../x', kind: 'app' },
       { id: '43', kind: 'evil' },
       { id: '44', pid: 'x', kind: 'overlay', owner: '42', x: 1.5, width: -3 },
@@ -95,8 +95,8 @@ test('winwatch output is checked before use', () => {
   assert.deepEqual(parseSnapshot(line), {
     foreground: '42',
     windows: [
-      { id: '42', pid: 7, kind: 'app', owner: null, title: 'メモ帳', x: -5, y: 10, width: 800, height: 600, minimized: false },
-      { id: '44', pid: 0, kind: 'overlay', owner: '42', title: '', x: 0, y: 0, width: 0, height: 0, minimized: false },
+      { id: '42', pid: 7, kind: 'app', owner: null, title: 'メモ帳', x: -5, y: 10, width: 800, height: 600, minimized: false, maximized: true },
+      { id: '44', pid: 0, kind: 'overlay', owner: '42', title: '', x: 0, y: 0, width: 0, height: 0, minimized: false, maximized: false },
     ],
   });
   assert.equal(parseSnapshot('{'), null);
