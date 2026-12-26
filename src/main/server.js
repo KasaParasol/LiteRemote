@@ -12,6 +12,7 @@ const FILES = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/keymap.js': ['keymap.js', 'text/javascript; charset=utf-8'],
   '/client.js': ['client.js', 'text/javascript; charset=utf-8'],
+  '/screen.js': ['screen.js', 'text/javascript; charset=utf-8'],
   '/seamless.js': ['seamless.js', 'text/javascript; charset=utf-8'],
   '/window.html': ['window.html', 'text/html; charset=utf-8'],
   '/window.js': ['window.js', 'text/javascript; charset=utf-8'],

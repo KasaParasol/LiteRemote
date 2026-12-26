@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { InputController } from './input.js';
+import { screenSize } from './screen.js';
 import { TileView } from './tiles.js';
 import { Viewport } from './viewport.js';
 
@@ -593,14 +594,6 @@ class Picture {
     this.video.srcObject = this.track ? new MediaStream([this.track]) : null;
     if (this.track) this.video.play().catch(() => {});
   }
-}
-
-/** This screen in CSS pixels, the same way the page reports it to the host (see measureScreen in client.js). */
-function screenSize() {
-  let { width, height } = screen;
-  const landscape = matchMedia('(orientation: landscape)').matches;
-  if (landscape ? width < height : width > height) [width, height] = [height, width];
-  return { cssWidth: width, cssHeight: height };
 }
 
 function chromeOf(win) {

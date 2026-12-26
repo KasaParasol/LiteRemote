@@ -3,6 +3,7 @@
 
 import { InputController } from './input.js';
 import { Keymap, KeymapDialog } from './keymap.js';
+import { screenSize } from './screen.js';
 import { Seamless } from './seamless.js';
 import { hmacSha256 } from './sha256.js';
 import { TileView } from './tiles.js';
@@ -183,11 +184,8 @@ function send(message) {
  * the seamless mode, whose windows are placed on it as on this screen).
  */
 function measureScreen() {
-  let { width, height } = screen;
-  // iPhone and iPad report the portrait size whatever the orientation.
-  const landscape = matchMedia('(orientation: landscape)').matches;
-  if (landscape ? width < height : width > height) [width, height] = [height, width];
-  return { width: Math.round(width * devicePixelRatio), height: Math.round(height * devicePixelRatio), cssWidth: width, cssHeight: height };
+  const { cssWidth, cssHeight } = screenSize();
+  return { width: Math.round(cssWidth * devicePixelRatio), height: Math.round(cssHeight * devicePixelRatio), cssWidth, cssHeight };
 }
 
 function options() {

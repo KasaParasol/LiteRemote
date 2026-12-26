@@ -134,6 +134,34 @@ static ActivePath WaitUntilExtended(const LRD_ADD_RESPONSE& monitor)
     return path;
 }
 
+// Windows restores the rotation it saved for a monitor, although the mode has the
+// shape of the client's screen as it is held now: a client that had an upright
+// display before would get its wide one turned on its side. The driver offers
+// only the requested mode, so any other size on the desktop is a rotated one.
+static ActivePath WithoutRotation(const LRD_ADD_RESPONSE& monitor, const ActivePath& path, LONG width, LONG height)
+{
+    const RECT& rect = path.Rect;
+    if (rect.right - rect.left == width && rect.bottom - rect.top == height) return path;
+
+    DEVMODEA mode = {};
+    mode.dmSize = sizeof(mode);
+    mode.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYORIENTATION;
+    mode.dmDisplayOrientation = DMDO_DEFAULT;
+    mode.dmPelsWidth = width;
+    mode.dmPelsHeight = height;
+    // Left of or above the primary display, the edge towards that one stays in place.
+    mode.dmPosition.x = rect.right <= 0 ? rect.right - width : rect.left;
+    mode.dmPosition.y = rect.bottom <= 0 ? rect.bottom - height : rect.top;
+    LONG result = ChangeDisplaySettingsExA(path.DeviceName.c_str(), &mode, nullptr, CDS_UPDATEREGISTRY, nullptr);
+    if (result != DISP_CHANGE_SUCCESSFUL)
+    {
+        std::cerr << "[displayctl] could not undo the rotation of " << path.DeviceName << " (" << result << ")" << std::endl;
+        return path;
+    }
+    ActivePath changed = FindActivePath(monitor);
+    return changed.Found ? changed : path;
+}
+
 // The displays added through this process, by serial, to find them again.
 static std::map<UINT32, LRD_ADD_RESPONSE> g_added;
 
@@ -186,6 +214,7 @@ static std::string Add(HANDLE driver, std::istringstream& arguments)
                           : "error Windows did not activate the virtual monitor";
     }
     g_added[request.Serial] = response;
+    path = WithoutRotation(response, path, static_cast<LONG>(request.Width), static_cast<LONG>(request.Height));
     return Describe(path);
 }
 
