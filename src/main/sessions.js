@@ -43,6 +43,9 @@ const RECLAIM_MS = 5000;      // after a (re)connection, how long the client may
  *     { available, reason, probe(), add(identity, mode): Promise<rect>, remove(identity), stop() } + 'lost' event
  *     If they are not available when wanted, the client is told why ('notice') and gets
  *     the primary monitor, or the seamless mode without places kept in step.
+ *   secureDesktop (optional; UAC prompts and the lock screen can be shown and operated): { secure } + 'secure' event
+ *     Chromium cannot capture them, only tilecast can: meanwhile, video sessions get
+ *     changed rectangles without sound instead.
  */
 export class SessionManager extends EventEmitter {
   #registry;
@@ -53,12 +56,13 @@ export class SessionManager extends EventEmitter {
   #clipboard;
   #windows;
   #leases;
+  #secureDesktop;
   #graceMs;
   #reclaimMs;
   #sessions = new Map();
   #approvals = new Map();
 
-  constructor({ registry, monitors, openStream, approve, input, clipboard, windows = null, displays = null, graceMs = 10_000, reclaimMs = RECLAIM_MS }) {
+  constructor({ registry, monitors, openStream, approve, input, clipboard, windows = null, displays = null, secureDesktop = null, graceMs = 10_000, reclaimMs = RECLAIM_MS }) {
     super();
     this.#registry = registry;
     this.#monitors = monitors;
@@ -67,6 +71,7 @@ export class SessionManager extends EventEmitter {
     this.#input = input;
     this.#clipboard = clipboard;
     this.#windows = windows;
+    this.#secureDesktop = secureDesktop;
     this.#graceMs = graceMs;
     this.#reclaimMs = reclaimMs;
     this.#leases = displays ? new DisplayLeases(displays, { restore: (lease) => this.#restoreWindows(lease) }) : null;
@@ -80,6 +85,17 @@ export class SessionManager extends EventEmitter {
     });
     windows?.on('change', () => {
       for (const session of this.#sessions.values()) this.#syncWindows(session);
+    });
+    secureDesktop?.on('secure', (secure) => {
+      for (const session of this.#sessions.values()) {
+        // What runs as rectangles just goes on; so does the seamless mode, which only shows windows.
+        const affected = secure ? session.wanted?.method === 'video' && !session.view?.seamless : session.substituted;
+        if (affected) this.#restart(session);
+        else if (secure && session.view?.seamless && session.controlled) {
+          this.#input.release(); // its input is ignored from now on, also that letting go of keys
+          session.controlled = false;
+        }
+      }
     });
     clipboard.on('change', (text) => {
       for (const session of this.#sessions.values()) if (session.client.control) session.stream?.clipboard(text);
@@ -213,6 +229,7 @@ export class SessionManager extends EventEmitter {
     if (!session) {
       session = {
         id: client.id, client, socket: null, wanted: null, view: null, stream: null, epoch: 0, dirty: false, running: null, controlled: false,
+        substituted: false, // rectangles instead of what the client chose, while the secure desktop is shown
         // Seamless mode: the app windows the client chose, whether new ones are added by themselves,
         // the windows known so far (to tell new ones), and what is being captured.
         chosen: new Set(), auto: false, known: null, captured: new Map(), unwatch: null, windowsSent: null,
@@ -450,6 +467,8 @@ export class SessionManager extends EventEmitter {
         session.clipboard = null;
       }
     } else if (session.view?.seamless) {
+      // The seamless mode does not show UAC prompts and the lock screen: nobody may operate them blindly.
+      if (this.#secureDesktop?.secure) return;
       if (Array.isArray(message)) this.#seamlessInput(session, message);
     } else if (session.view && this.#input.apply(session.view, message)) {
       session.controlled = true;
@@ -504,11 +523,12 @@ export class SessionManager extends EventEmitter {
         if (session.view.seamless) session.unwatch = this.#windows.watch();
         this.#sendMonitors(session);
         const epoch = ++session.epoch;
+        session.substituted = Boolean(this.#secureDesktop?.secure) && !session.view.seamless && (wanted.method === 'video' || wanted.audio);
         const stream = await this.#openStream({
           client,
           view: session.view,
-          audio: wanted.audio,
-          method: wanted.method,
+          audio: wanted.audio && !session.substituted,
+          method: session.substituted ? 'tiles' : wanted.method,
           chroma: wanted.chroma,
           key: client.key,
           onSignal: (message) => {

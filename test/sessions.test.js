@@ -35,7 +35,7 @@ class FakeSocket extends EventEmitter {
   }
 }
 
-function setup(t, { approve = async () => ({ control: true }), openFails = () => false, windowList = null, virtual = false, unnamed = false, addFails = false, installed = true, graceMs = 10_000, reclaimMs = 0 } = {}) {
+function setup(t, { approve = async () => ({ control: true }), openFails = () => false, windowList = null, virtual = false, unnamed = false, addFails = false, installed = true, secure = null, graceMs = 10_000, reclaimMs = 0 } = {}) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'rd-'));
   t.after(() => fs.rmSync(directory, { recursive: true }));
   const monitorList = MONITORS.map((monitor) => ({ ...monitor }));
@@ -92,8 +92,16 @@ function setup(t, { approve = async () => ({ control: true }), openFails = () =>
   const streams = [];
   const approvals = [];
   const registry = new ClientRegistry(path.join(directory, 'clients.json'));
+  // Whether a UAC prompt or the lock screen is shown; null: cannot be told or captured.
+  const secureDesktop = secure === null ? null : Object.assign(new EventEmitter(), {
+    secure,
+    show(value) {
+      this.secure = value;
+      this.emit('secure', value);
+    },
+  });
   const manager = new SessionManager({
-    registry, monitors, input, clipboard, windows, displays, graceMs, reclaimMs,
+    registry, monitors, input, clipboard, windows, displays, secureDesktop, graceMs, reclaimMs,
     approve: (name, info) => (approvals.push(info), approve(name, info)),
     openStream: async (options) => {
       if (openFails()) throw new Error('boom');
@@ -113,7 +121,7 @@ function setup(t, { approve = async () => ({ control: true }), openFails = () =>
     manager.attach(socket, '::ffff:10.0.0.2');
     return socket;
   };
-  return { monitors, monitorList, windows, displays, input, injected, clipboard, streams, approvals, registry, manager, connect };
+  return { monitors, monitorList, windows, displays, secureDesktop, input, injected, clipboard, streams, approvals, registry, manager, connect };
 }
 const types = (socket) => socket.sent.map(({ type, state }) => state ?? type);
 const open = (streams) => streams.filter((stream) => stream.open);
@@ -624,4 +632,56 @@ test('without the driver the seamless mode tells why places are not kept in step
 test('a view-only client is not told about the driver in the seamless mode: it would not get a virtual display anyway', async (t) => {
   const { socket } = await seamlessVirtual(t, { installed: false, approve: async () => ({ control: false }) });
   assert.ok(!socket.sent.some(({ type }) => type === 'notice'));
+});
+
+test('video becomes rectangles without sound while the secure desktop is shown', async (t) => {
+  const { streams, secureDesktop, connect } = setup(t, { secure: false });
+  connect().hello({ method: 'video', audio: true });
+  await sleep(10);
+  const current = () => open(streams).map(({ method, audio }) => [method, audio]);
+  assert.deepEqual(current(), [['video', true]]);
+  secureDesktop.show(true);
+  await sleep(10);
+  assert.deepEqual(current(), [['tiles', false]]);
+  secureDesktop.show(false);
+  await sleep(10);
+  assert.deepEqual(current(), [['video', true]]);
+  assert.equal(streams.length, 3);
+});
+
+test('rectangles go on while the secure desktop is shown, and can be operated', async (t) => {
+  const { streams, secureDesktop, injected, connect } = setup(t, { secure: false });
+  connect().hello({ method: 'tiles', audio: true });
+  await sleep(10);
+  secureDesktop.show(true);
+  streams[0].onInput(JSON.stringify(['button', 0, true]));
+  secureDesktop.show(false);
+  await sleep(10);
+  assert.equal(streams.length, 1);
+  assert.ok(streams[0].open);
+  assert.deepEqual(injected, [['m1', 'button', 0, true]]);
+});
+
+test('connecting while the secure desktop is shown gets the sound once it is gone', async (t) => {
+  const { streams, secureDesktop, connect } = setup(t, { secure: true });
+  connect().hello({ method: 'tiles', audio: true });
+  await sleep(10);
+  assert.equal(streams[0].audio, false);
+  secureDesktop.show(false);
+  await sleep(10);
+  assert.deepEqual(open(streams).map(({ method, audio }) => [method, audio]), [['tiles', true]]);
+});
+
+test('the seamless mode does not operate the secure desktop, which it does not show', async (t) => {
+  const { streams, secureDesktop, injected, connect } = setup(t, { secure: false, windowList: [] });
+  connect().hello({ monitor: 'windows', method: 'video' });
+  await sleep(10);
+  streams[0].onInput(JSON.stringify(['key', 'Enter', true]));
+  secureDesktop.show(true);
+  streams[0].onInput(JSON.stringify(['key', 'KeyA', true]));
+  assert.deepEqual(injected.map((entry) => entry.at(-2) ?? entry[0]), ['Enter', 'release']);
+  secureDesktop.show(false);
+  streams[0].onInput(JSON.stringify(['key', 'KeyB', true]));
+  assert.equal(injected.at(-1).at(-2), 'KeyB');
+  assert.equal(streams.length, 1);
 });

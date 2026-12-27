@@ -10,6 +10,7 @@ import { parseArgs } from 'node:util';
 import QRCode from 'qrcode';
 import { ClientRegistry } from './clients.js';
 import { ClipboardSync } from './clipboard.js';
+import { Helpers } from './helpers.js';
 import { InputInjector, LoggedInput } from './input.js';
 import { MockMonitors, MockVirtualDisplays } from './mock-monitors.js';
 import { Monitors } from './monitors.js';
@@ -34,6 +35,7 @@ const { values: options } = parseArgs({
     'cert-dir': { type: 'string' },                       // server.crt and server.key; default: <app>/certs
     http: { type: 'boolean', default: false },            // plain http even with a certificate
     hidden: { type: 'boolean', default: false },          // start in the notification area only
+    'helper-pipe': { type: 'string' },                    // given by the service, which starts helpers as SYSTEM: see helpers.js
   },
 });
 const root = app.getAppPath();
@@ -66,8 +68,11 @@ async function main() {
   const monitors = mock ? new MockMonitors(root) : new Monitors();
   const windows = mock ? new MockWindows(monitors) : seamlessWindows();
   const displays = mock ? new MockVirtualDisplays(monitors, { installed: !options['mock-no-driver'] }) : virtualDisplays();
+  const helpers = new Helpers({ root, pipe: options['helper-pipe'] });
   // Mock windows move when told to, so that the seamless mode can be tried out.
-  const input = mock ? new LoggedInput({ onPlace: (id, frame) => windows.place(id, frame) }) : new InputInjector(path.join(root, 'build', 'inputctl.exe'));
+  const input = mock ? new LoggedInput({ onPlace: (id, frame) => windows.place(id, frame) }) : new InputInjector(...helpers.command('inputctl'));
+  const secureDesktop = !mock && helpers.privileged ? input : null;
+  secureDesktop?.watch();
   const clipboardSync = new ClipboardSync(mock ? memoryClipboard() : clipboard);
   const registry = new ClientRegistry(path.join(app.getPath('userData'), 'clients.json'));
   const settings = new Settings(path.join(app.getPath('userData'), 'settings.json'));
@@ -76,12 +81,13 @@ async function main() {
   };
   const { openStream, applySettings } = createStreamOpener({
     root,
+    helpers,
     settings,
     monitors,
     windows,
     onStats: (client, stats) => toWindow('stats', { id: client.id, stats }),
   });
-  const sessions = new SessionManager({ registry, monitors, windows, displays, openStream, approve, input, clipboard: clipboardSync });
+  const sessions = new SessionManager({ registry, monitors, windows, displays, openStream, approve, input, clipboard: clipboardSync, secureDesktop });
 
   const tls = loadCertificate();
   const server = new HttpServer(path.join(root, 'src', 'client'), { tls });

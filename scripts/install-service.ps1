@@ -12,7 +12,8 @@
 #     opens it in Windows Defender Firewall for private and domain networks;
 #   - registers and starts the "LiteRemote" service. It starts the app, in the
 #     notification area, for whoever signs in at this PC, with their administrator
-#     rights, so that elevated windows can be operated too.
+#     rights, so that elevated windows can be operated too. For administrators it also
+#     shows and operates UAC prompts and the lock screen (see native/service).
 # Run it again to update an installation, e.g. after git pull and a new build.
 #
 #   pwsh -File scripts/install-service.ps1 [-Port 65432] [-InstallDir <folder>] [-Http] [-NewCertificate]

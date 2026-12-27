@@ -8,6 +8,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "../shared/InputDesktop.h"
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -200,8 +201,8 @@ private:
         }
         catch (const std::exception& error)
         {
-            // The lock screen, a UAC prompt and the sign-in screen are on the secure
-            // desktop, which only SYSTEM may capture: wait until it is gone.
+            // The lock screen and UAC prompts are on the secure desktop, which only SYSTEM
+            // may capture. The service starts this program as SYSTEM; otherwise wait until it is gone.
             m_goneSince = 0;
             if (m_failures++ == 0) std::cerr << error.what() << "; waiting" << std::endl;
             return false;
@@ -212,6 +213,7 @@ private:
     /// since the host's idea of it may be off by rounding.
     void Open()
     {
+        m_desktop.Follow();  // a UAC prompt or the lock screen may have come or gone
         ComPtr<IDXGIFactory1> factory;
         Check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
         ComPtr<IDXGIAdapter1> bestAdapter;
@@ -377,6 +379,7 @@ private:
 
     static Rect ToRect(const RECT& r) { return { r.left, r.top, r.right, r.bottom }; }
 
+    InputDesktop m_desktop;
     RECT m_place;
     LUID m_luid = {};
     ComPtr<ID3D11Device> m_d3d;

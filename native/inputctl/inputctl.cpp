@@ -19,14 +19,18 @@
 //                                   also for a maximized window; with maximize 1 it is then maximized
 //                                   on the display that holds this rectangle
 //
-// stdout: "ready" once started. Problems are reported on stderr.
+// stdout: "ready" once started, then "desktop secure" or "desktop default" at the
+// start and whenever it changes: whether a UAC prompt or the lock screen is shown.
+// Problems are reported on stderr.
 //
 // Windows does not let a normal process send input to elevated windows, the UAC
-// prompt or the lock screen; such input is dropped.
+// prompt or the lock screen; such input is dropped. Started as SYSTEM by the
+// service (see native/service), this program reaches all of them.
 
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "../shared/InputDesktop.h"
 #include <windows.h>
 #include <dwmapi.h>
 #include <algorithm>
@@ -36,6 +40,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 static bool g_warned = false;
@@ -229,12 +234,32 @@ static std::string FromHex(const std::string& hex)
     return out;
 }
 
+/// Reports whether the secure desktop is shown. Only SYSTEM can tell; others report nothing for it.
+static void WatchDesktop()
+{
+    std::wstring last;
+    for (;; Sleep(200))
+    {
+        const HDESK desktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+        if (!desktop) continue;
+        const std::wstring name = DesktopName(desktop);
+        CloseDesktop(desktop);
+        if (name.empty() || name == last) continue;
+        last = name;
+        const std::string line = _wcsicmp(name.c_str(), L"Default") == 0 ? "desktop default\n" : "desktop secure\n";
+        DWORD written;
+        WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+    }
+}
+
 int main()
 {
     // Physical pixels everywhere, whatever the scaling of each display.
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     Injector injector;
+    InputDesktop desktop;
     std::cout << "ready" << std::endl;
+    std::thread(WatchDesktop).detach();
     std::string line;
     while (std::getline(std::cin, line))
     {
@@ -243,6 +268,7 @@ int main()
             std::istringstream input(line);
             std::string command;
             input >> command;
+            desktop.Follow();
             if (command == "move")
             {
                 int x, y;
@@ -295,6 +321,7 @@ int main()
             std::cerr << error.what() << std::endl;
         }
     }
+    desktop.Follow();
     injector.Release();
     return 0;
 }

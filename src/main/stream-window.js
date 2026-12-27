@@ -18,7 +18,7 @@ import { TileCapture } from './tile-capture.js';
  * Captures are named by a key: the index of a monitor in the view, or 'w' and the
  * id of a window.
  */
-export function createStreamOpener({ root, settings, monitors, windows, onStats }) {
+export function createStreamOpener({ root, helpers, settings, monitors, windows, onStats }) {
   const streams = new Map(); // webContents id -> stream
   const electronSession = session.fromPartition('stream');
 
@@ -40,7 +40,7 @@ export function createStreamOpener({ root, settings, monitors, windows, onStats 
     const window = typeof key === 'string' ? stream.windows.get(key.slice(1)) : null;
     const part = typeof key === 'number' ? stream.view.parts[key] : null;
     if (!window && !part) return;
-    const capture = new TileCapture(path.join(root, 'build', 'tilecast.exe'), window ? windows.tileArguments(window) : monitors.tileArguments(part), {
+    const capture = new TileCapture(...helpers.command('tilecast', window ? windows.tileArguments(window) : monitors.tileArguments(part)), {
       onMessages: (messages) => {
         if (!stream.window.isDestroyed()) stream.window.webContents.send('stream:tiles', key, messages);
       },

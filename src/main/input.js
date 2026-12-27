@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { spawn } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import readline from 'node:readline';
 
 const MAX_TEXT = 1000;
 const MAX_WHEEL = 120 * 20;
+const RESTART_MS = 2000;
 
 // KeyboardEvent.code -> PC/AT scancode (set 1); 0x100 marks the E0 prefix.
 // Scancodes describe key positions, so the host's keyboard layout decides the characters.
@@ -72,13 +74,29 @@ export function toCommand(monitor, message) {
   }
 }
 
-/** Runs inputctl.exe, started on first use and again if it exits. */
-export class InputInjector {
+/**
+ * Runs inputctl.exe, started on first use and again if it exits.
+ *
+ * With watch(), it runs all the time and tells whether Windows shows its secure
+ * desktop (a UAC prompt or the lock screen): `secure`, and the 'secure' (boolean)
+ * event. Only an inputctl running as SYSTEM can tell (see helpers.js).
+ */
+export class InputInjector extends EventEmitter {
   #exe;
+  #args;
   #child = null;
+  #watching = false;
+  secure = false;
 
-  constructor(exe) {
+  constructor(exe, args = []) {
+    super();
     this.#exe = exe;
+    this.#args = args;
+  }
+
+  watch() {
+    this.#watching = true;
+    this.#start();
   }
 
   apply(monitor, message) {
@@ -107,22 +125,39 @@ export class InputInjector {
   }
 
   stop() {
+    this.#watching = false;
     this.#child?.stdin.end();
     this.#child = null;
   }
 
+  #start() {
+    if (this.#child) return;
+    const child = spawn(this.#exe, this.#args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    child.stdin.on('error', () => {}); // reported through 'exit'
+    child.on('error', (error) => console.error('[inputctl]', error.message));
+    child.on('exit', () => {
+      if (this.#child !== child) return;
+      this.#child = null;
+      if (!this.#watching) return;
+      this.#setSecure(false); // unknown until it runs again
+      setTimeout(() => this.#watching && this.#start(), RESTART_MS);
+    });
+    readline.createInterface({ input: child.stderr }).on('line', (text) => console.error(`[inputctl] ${text}`));
+    readline.createInterface({ input: child.stdout }).on('line', (text) => {
+      const [, desktop] = /^desktop (secure|default)$/.exec(text) ?? [];
+      if (desktop && this.#watching && this.#child === child) this.#setSecure(desktop === 'secure');
+    });
+    this.#child = child;
+  }
+
+  #setSecure(secure) {
+    if (secure === this.secure) return;
+    this.secure = secure;
+    this.emit('secure', secure);
+  }
+
   #write(line) {
-    if (!this.#child) {
-      const child = spawn(this.#exe, [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
-      child.stdin.on('error', () => {}); // reported through 'exit'
-      child.on('error', (error) => console.error('[inputctl]', error.message));
-      child.on('exit', () => {
-        if (this.#child === child) this.#child = null;
-      });
-      readline.createInterface({ input: child.stderr }).on('line', (text) => console.error(`[inputctl] ${text}`));
-      child.stdout.resume();
-      this.#child = child;
-    }
+    this.#start();
     this.#child.stdin.write(`${line}\n`);
   }
 }
